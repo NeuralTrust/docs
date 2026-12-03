@@ -7,7 +7,8 @@ GitHub Copilot provides inline code completions and agent workflows. **Copilot
 CLI**, **VS Code Agent mode**, and the **cloud coding agent** can run shell
 commands, edit files, and call external tools.
 
-TrustGuard hooks evaluate prompt submissions, tool calls, and tool results. Local
+TrustGuard hooks evaluate prompt submissions, tool calls, and tool results. With
+the plugin, a blocked prompt is replaced before it reaches the model. Local
 hooks run on the developer's machine; cloud coding-agent jobs use hooks committed
 to the repository.
 
@@ -25,7 +26,7 @@ Microsoft Copilot Studio is a separate product. See
 
 | Product | Scope | Controls |
 | --- | --- | --- |
-| **[TrustGuard](/trustguard/overview)** | Evaluates prompt submissions, tool calls, and tool results against an organization [policy](/trustguard/concepts/policies), using a [collector](/trustguard/concepts/collectors) on the developer's machine or a repository hook for cloud jobs. | Prompt submissions: audit only · tool calls: Block or Ask · tool results: Block after execution |
+| **[TrustGuard](/trustguard/overview)** | Evaluates prompt submissions, tool calls, and tool results against an organization [policy](/trustguard/concepts/policies), using a [collector](/trustguard/concepts/collectors) on the developer's machine or a repository hook for cloud jobs. | Prompt submissions: Block (replaced before the model) with the plugin; audit only with MDM policy hooks and cloud jobs · tool calls: Block or Ask · tool results: Block after execution |
 | **[TrustGate](/trustgate/overview)** | Exposes the MCP registries and tools assigned to an application. MCP (Model Context Protocol) connects Copilot Chat to systems such as trackers, databases, and internal APIs. | Tool availability · application authentication · per-tool rate limits |
 
 Install TrustGuard from the
@@ -206,10 +207,12 @@ application's **Connect** page into the MCP configuration UI instead.
 
 **Hooks.**
 
-1. Run Copilot CLI, send a test prompt, then trigger a shell tool call.
-2. Confirm both events in TrustGuard **Activity**. They carry
-   `source.application = copilot-plugin`. The prompt is audit-only; enforcement
-   applies at tool events.
+1. Run Copilot CLI and send a prompt that your policy should block.
+2. Confirm that the model receives
+   `[Message blocked by your organization's security policy]` instead of your
+   prompt, and that the event appears in TrustGuard **Activity** with
+   `source.application = copilot-plugin`.
+3. Trigger a shell tool call and confirm that event in **Activity** as well.
 
 Smoke-test the binary (optional):
 
@@ -229,23 +232,34 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command"
 
 | Surface | Monitor | Block | Redact |
 | --- | :--: | :--: | :--: |
-| LLM input | ✅ | ❌ | ❌ |
+| LLM input | ✅ | ⚠️ | ❌ |
 | LLM output | ➖ | ➖ | ➖ |
 | Tool call | ✅ | ✅ | ❌ |
 | Tool result | ✅ | ⚠️ | ❌ |
 
 TrustGuard receives prompt submissions, tool calls, and tool results from
-Copilot CLI, VS Code Agent mode, and cloud coding-agent jobs. Copilot discards
-command-hook output at `userPromptSubmitted`, so prompts are audit-only.
-Block and Ask apply to tool calls; a Block on a tool result flags or replaces
-the result after the call has run.
+Copilot CLI, VS Code Agent mode, and cloud coding-agent jobs. The plugin
+registers `userPromptTransformed` and, on a deny verdict, returns
+`modifiedTransformedPrompt` so Copilot substitutes a notice before the model
+call. Only the user-authored `prompt` field is evaluated, not Copilot's
+runtime context (`<current_datetime>`, `<system_reminder>`, and similar
+blocks). MDM policy hooks and cloud jobs still use `userPromptSubmitted` and
+remain audit-only.
+
+The ⚠️ on LLM input reflects those audit-only paths, and that a blocked
+prompt still runs the turn: the model answers the notice. Block and Ask apply
+to tool calls; a Block on a tool result flags or replaces the result after the
+call has run.
 
 **Ask.** Copilot honors Ask on tool calls by displaying its approval prompt. There
 is no user to prompt in the cloud coding agent, so Copilot treats the unresolved
 approval as denied. Use a **Block** policy action for cloud jobs that must stop
 the call.
 
-**Limits.** Inline code completions (ghost text) expose no hooks. The hooks also
+**Limits.** Prompt blocking with the plugin requires Copilot CLI 1.0.115 or
+later and VS Code 1.147 or later. On a blocked prompt the turn still runs: the
+model answers the notice, and the original text stays in the local chat
+history. Inline code completions (ghost text) expose no hooks. The hooks also
 do not evaluate model responses or tool declarations. Use TrustGate to control
 which tools are available.
 
@@ -260,7 +274,7 @@ can undo a tool call that has already run.
 
 | Copilot event | TrustGuard | What you can stop | Enforcement |
 | --- | --- | --- | --- |
-| `userPromptSubmitted` | `protocol: llm`, `direction: input` | Visibility into jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII pasted into the agent ([DLP](/trustguard/detectors/data-loss-prevention)) | **Audit only**. Copilot discards command-hook output at this event, so findings are recorded but the prompt is not blocked |
+| `userPromptTransformed` | `protocol: llm`, `direction: input` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII pasted into the agent ([DLP](/trustguard/detectors/data-loss-prevention)) | **Block**. The prompt is replaced by a notice before it reaches the model. MDM policy hooks still use `userPromptSubmitted` and remain audit-only |
 | `preToolUse` (shell) | `protocol: all`, `direction: input` | Dangerous or out-of-policy commands | **Block**, returned to Copilot as `permissionDecision: "deny"`, or **Ask** |
 | `preToolUse` (MCP and other tools) | `protocol: mcp`, `tools/call`, `direction: input` | Risky MCP tool calls | **Block**, returned to Copilot as `permissionDecision: "deny"`, or **Ask** |
 | `postToolUse` | `protocol: mcp`, tool result, `direction: output` | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) in MCP or tool output | **Block**. The result is marked as untrusted context and replaced on native payloads |
@@ -294,7 +308,8 @@ repository and plugin hooks, and `disableAllHooks` does not apply to them. That
 ordering prevents developers from disabling the MDM-deployed hooks.
 
 **Failure behavior.** Normal data-plane errors follow the configured
-`fail_mode`. A detector that cannot run is different: it always blocks in
+`fail_mode`. For `userPromptTransformed`, `closed` replaces the model-facing
+prompt with the policy notice; `open` leaves it unchanged. A detector that cannot run is different: it always blocks in
 Enforce and is only recorded in Observe, and the user sees a message that the
 request could not be evaluated. Two installation failures are handled separately, and only by the
 **policy-hook wrapper**:
@@ -340,7 +355,8 @@ infer one.
 
 | Symptom | Cause |
 |---|---|
-| A block gate on a prompt did not stop it | Expected. Copilot discards command-hook output at `userPromptSubmitted`, so prompts are audit-only. Enforce at the tool events |
+| A block gate on a prompt did not stop it | Expected with MDM policy hooks, cloud coding-agent jobs, or a Copilot version below the requirement (CLI ≥ 1.0.115, VS Code ≥ 1.147). The plugin replaces the prompt on `userPromptTransformed` |
+| A follow-up in VS Code was not evaluated | Messages sent while the agent is still working (steering) skip the hook. Set `chat.requestQueuing.defaultAction` to `"queue"` so the follow-up waits, until Copilot runtime 1.0.115 or later handles steering |
 | No events appear from the editor | Inline completions expose no hooks. Only Agent mode, Copilot CLI and the cloud agent are hooked |
 | A finding on a tool result did not stop anything | Expected. `postToolUse` fires after the tool runs. The result is flagged and replaced on native payloads, but the call cannot be undone |
 | An `ask` gate stops a cloud job | Expected. No interactive user is available to approve the action, so Copilot treats it as denied. Use **Block** to express a noninteractive policy explicitly |
