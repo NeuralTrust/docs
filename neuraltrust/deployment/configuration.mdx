@@ -41,6 +41,7 @@ are opt-out: set one to `false` to leave it out
 | `global.autoGenerateSecrets` | `true` | Chart owns the credentials it can generate. |
 | `global.preserveExistingSecrets` | `false` | For GitOps: pre-create every Secret and set `true`. |
 | `global.proxy` | Only when egress goes through a proxy | Sends outbound calls through your corporate proxy — see [Corporate egress proxy](#corporate-egress-proxy). |
+| `global.telemetry.rawRetention` | Empty keeps 90 days | Hybrid: how long TrustGate and TrustGuard keep raw payloads in your PostgreSQL. Whole hours such as `"4320h"`, or `"0"` to keep everything. Older rows are deleted hourly. |
 | `global.observability.operationalTelemetry` | `false` by default; recommended `true` | TrustGate and TrustGuard export their own health traces and metrics — see [Operational telemetry](#operational-telemetry). |
 
 Leave `watchdog.enabled` off unless NeuralTrust asks you to enable it.
@@ -464,13 +465,15 @@ renders two gateway replicas and one Deployment per worker, all on the
 | --- | --- | --- |
 | `prompt-jailbreak` | 2 | TrustGuard's prompt guard, on every request |
 | `topic-guard` | 2 | TrustGuard topic policies |
+| `dlp` | 2 | TrustGuard DLP detectors |
+| `multiturn-guard` | 2 | TrustGuard's multi-turn guard |
 | `toxicity` | 1 | Toxicity detection |
 | `indirect-prompt-injections` | 1 | Indirect prompt injection detection |
 | `complexity` | 1 | TrustGate's smart-routing scorer. Rendered only when TrustGate is installed |
 
-That is seven worker pods with all products, and six with TrustGuard only.
+That is eleven worker pods with all products, and ten with TrustGuard only.
 Default worker requests are 1 CPU and 3 GiB, with 2 CPU and 4 GiB limits, and
-`topic-guard` raises its memory limit to 5 GiB. A worker's own `resources`
+`topic-guard`, `dlp` and `multiturn-guard` raise their memory limit to 5 GiB. A worker's own `resources`
 merge over `firewall.firewall.workerDefaults.resources`: the keys it sets win,
 and the rest are inherited. The images ship every model, so no Hugging Face
 token or model download is involved. The workers are the largest memory
@@ -542,8 +545,8 @@ firewall:
       cudaMpsPinnedDeviceMemLimit: "6000M"
 ```
 
-Every worker pod requests one GPU (`nvidia.com/gpu: 1`): seven with all
-products, six with TrustGuard only. Without sharing, each one needs a GPU of its
+Every worker pod requests one GPU (`nvidia.com/gpu: 1`): eleven with all
+products, ten with TrustGuard only. Without sharing, each one needs a GPU of its
 own. Share every GPU among several **CUDA MPS clients** instead, and size the
 pool so it has at least as many GPU slots as worker pods.
 
@@ -554,8 +557,8 @@ How many clients a GPU holds is set by the device memory each client may pin,
 
 | `cudaMpsPinnedDeviceMemLimit` | Clients per NVIDIA L4 (24 GB) | Fits |
 | --- | --- | --- |
-| `3500M`, the chart default | 6 | TrustGuard only on **one** L4 node; all products on two |
-| `6000M`, as in the example above | 4 | All products on **two** L4 nodes |
+| `3500M`, the chart default | 6 | TrustGuard only and all products on **two** L4 nodes |
+| `6000M`, as in the example above | 4 | TrustGuard only and all products on **three** L4 nodes |
 
 Set the node pool's MPS client count to match: on GKE, the GPU sharing strategy
 `MPS` with `max_shared_clients_per_gpu`; on EKS, MPS sharing in the NVIDIA device
