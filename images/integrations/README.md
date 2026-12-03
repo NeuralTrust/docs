@@ -50,4 +50,5 @@ Added for the catalog on 2026-09-23:
 - `haystack.svg`, `go.svg`: [Simple Icons](https://simpleicons.org) (CC0).
 - `langfuse.svg`: [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT).
 - `code.svg`, `globe.svg`: [Lucide](https://lucide.dev) (ISC).
+- `kiro.svg`: [LobeHub icons](https://github.com/lobehub/lobe-icons) (MIT), added 2026-11-30.
 - `portkey.png`: Portkey's docs favicon. `litellm.png`: LiteLLM's docs favicon.
