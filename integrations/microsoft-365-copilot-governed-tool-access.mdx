@@ -1,179 +1,90 @@
 ---
 title: "Microsoft 365 Copilot: governed tool access"
 sidebarTitle: "Set up governed tool access"
-description: "Decide which MCP tools Microsoft 365 Copilot can reach through a TrustGate application, as an agent users invoke or as a connector deployed across the tenant"
+description: "Connect Microsoft 365 Copilot to the TrustGate Employee portal, so each person reaches the MCP servers they installed, as themselves, through a connector deployed across the tenant"
 ---
 
 Microsoft 365 Copilot reaches external systems through remote MCP servers. Point
-that connection at a TrustGate application and Copilot sees only the tools in
-that application's toolkit, every call carries the signed-in user's identity, and
-the upstream credentials stay in the gateway.
+that connection at the [Employee portal](/trustgate/mcp/store) and each person
+signs in to NeuralTrust once. From then on Copilot sees the MCP servers that
+person installed, bounded by their [Access](/trustgate/access/overview) level,
+every call runs as them, and the upstream credentials stay in the gateway.
 
-There are two ways to deploy it. The setup in TrustGate and Microsoft Entra is
-the same for both; only the final step differs.
+You register Copilot once for the organization, in three places:
+
+| Where | What you do |
+|---|---|
+| TrustGate | Register Copilot and receive its client ID and secret |
+| Teams Developer Portal | Register the OAuth client with those values |
+| Microsoft 365 admin center | Add the connector and roll it out |
 
 Read [Microsoft 365 Copilot](/integrations/microsoft-365-copilot) first for what
 this covers and what it does not.
-
-## Choosing a route
-
-| | Declarative agent | Federated connector |
-|---|---|---|
-| Applies | When the user invokes the agent | In base Copilot, with nothing to invoke |
-| Deployed by | A developer, then an administrator | An administrator |
-| Agent instructions | Yours to write | Not applicable |
-| Office panes | Verified in Word and Excel | Not available at the time of writing |
-| Extra requirement | Custom app upload enabled | Global Administrator or AI Administrator |
-
-Agent instructions are the practical difference. On the agent route you control
-how the assistant behaves when a tool is blocked or a result looks suspicious.
-You can run both routes against the same application.
 
 ## Before you start
 
 | Requirement | Notes |
 |---|---|
 | Microsoft 365 Copilot licence | On every account that will use it |
-| Entra permissions | To register an application in your tenant |
+| Global Administrator or AI Administrator | To add the connector in the Microsoft 365 admin center |
 | Teams Developer Portal access | To register the OAuth client |
-| TrustGate workspace | With Agent Gateway provisioned |
+| TrustGate **Admin** | To register Copilot in **Access**. A Viewer sees the registrations but cannot change them |
+| A SaaS gateway | Copilot calls the Employee portal from Microsoft's cloud. A Hybrid gateway does not offer this setup |
+| Servers in the Employee portal | People need an Access level that lets them install the servers they need, and those servers **Installed** |
 
 <Warning>
-Confirm the Copilot licence before anything else. Without it an agent installs,
-opens and chats, but its plugin never loads, and the only error raised is a
-generic token store failure that does not mention licensing. The Microsoft 365
-Agents Toolkit reports this in its Accounts panel as **Copilot Access Disabled**.
+Confirm the Copilot licence on each account before anything else. Without it,
+tools from MCP servers never load, and the only error raised is a generic token
+store failure that does not mention licensing.
 </Warning>
 
 <Steps>
-<Step title="Register the Entra application" titleSize="h2" id="1-register-the-entra-application">
+<Step title="Register Copilot in TrustGate" titleSize="h2" id="1-register-copilot-in-trustgate">
 
-In the [Microsoft Entra admin center](https://entra.microsoft.com), under **App
-registrations**, select **New registration**. Choose **Accounts in this
-organizational directory only** and leave the redirect URI empty. Copy the
-**Application (client) ID**.
+Go to **Access**, select **How to connect**, and under **Tools** open the **M365
+Copilot** tab. Select **Register Copilot**, keep or change the name, and
+select **Register**.
 
-Then configure it:
+The name is what people see on the consent screen when they sign in. TrustGate
+then shows the **Client ID** and **Client secret**.
 
-1. In **Expose an API**, set the Application ID URI to `api://<appId>` and add a
-   scope named `mcp.access`, consentable by admins and users, enabled.
-2. In **Manifest**, inside the `api` object, set `"requestedAccessTokenVersion": 2`.
-3. In **Authentication**, add a **Web** platform with both redirect URIs below.
-4. In **Certificates & secrets**, create a client secret and copy its value. It
-   is shown once.
+<Warning>
+Copy the client secret now. It is shown once. If you lose it, rotate it (see
+[Manage the registration](#manage-the-registration)).
+</Warning>
 
-```text
-https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect
-https://teams.microsoft.com/api/platform/v1.0/oAuthConsentRedirect
-```
-
-The token version matters. The default issues v1 tokens, whose issuer is
-`https://sts.windows.net/<tenantId>/` rather than the v2 issuer the trust anchor
-expects.
+The rest of the tab lists every other value the next two steps ask for, each with
+a copy button. Keep it open.
 
 </Step>
 
-<Step title="Add the trust anchor in TrustGate" titleSize="h2" id="2-add-the-trust-anchor-in-trustgate">
-
-Go to **Settings → Agent Gateway → Machine identity** and select **Add trust
-anchor**.
-
-| Field | Value |
-|---|---|
-| `issuer` | `https://login.microsoftonline.com/<tenantId>/v2.0` |
-| `jwks_url` | `https://login.microsoftonline.com/<tenantId>/discovery/v2.0/keys` |
-| `audiences` | `api://<appId>` |
-| `subject_claim` | `oid` |
-
-Leave **Allowed client IDs** empty. Pin it in [Harden](#harden), once a working
-call shows the real value.
-
-TrustGate validates a token Entra signed. It does not broker the login, so there
-is no authorization server to configure here.
-
-</Step>
-
-<Step title="Create the application" titleSize="h2" id="3-create-the-application">
-
-Go to **Access → Applications → New application**. On **General**, add the MCP
-servers and assign the toolkit. On **Auth**, choose **A JWT** and select the
-trust anchor from the previous step.
-
-Keep the toolkit minimal. Assign read-only tools unless Copilot needs to write.
-The toolkit is the containment layer: it bounds what a successful injection can
-do if a detector misses it.
-
-Copy the URL from the **Connect** tab instead of assembling it manually.
-
-</Step>
-
-<Step title="Register the OAuth client" titleSize="h2" id="4-register-the-oauth-client">
+<Step title="Register the OAuth client in the Teams Developer Portal" titleSize="h2" id="2-register-the-oauth-client-in-the-teams-developer-portal">
 
 In the [Teams Developer Portal](https://dev.teams.microsoft.com), go to **Tools
 → OAuth client registration → Register client**.
 
 | Field | Value |
 |---|---|
-| Base URL | The MCP URL from the previous step |
+| Registration name | Any name you will recognize |
+| Base URL | The Employee portal's MCP URL, `https://<mcp-host>/store/mcp` |
 | Restrict usage by organization | My organization only |
-| Restrict usage by Teams app | See below |
-| Client ID and secret | From step 1 |
-| Authorization endpoint | `https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/authorize` |
-| Token endpoint | `https://login.microsoftonline.com/<tenantId>/oauth2/v2.0/token` |
-| Refresh endpoint | Same as the token endpoint |
-| Scope | `api://<appId>/mcp.access` |
-| PKCE | Off, a client secret is in use |
+| Restrict usage by Teams app | Any Teams app |
+| Client ID | From step 1 |
+| Client secret | From step 1 |
+| Authorization endpoint | `https://<mcp-host>/oauth/authorize` |
+| Token endpoint | `https://<mcp-host>/oauth/token` |
+| Refresh endpoint | `https://<mcp-host>/oauth/token`, the same as the token endpoint |
+| Scope | `openid profile email` |
+| PKCE | On |
 
-Copy the **registration ID**.
+Save, and copy the **registration ID**.
 
-For the connector route, set **Restrict usage by Teams app** to *Any Teams app*:
-a connector is not a Teams app, so a registration bound to an app ID does not
-apply to it. For the agent route, bind it to the agent's Teams app ID once the
-agent exists. If you deploy both routes, register two clients rather than
-widening one.
-
-<Warning>
-Do not use the Agents Toolkit's `oauth/register` action for this. It accepts no
-scope, so Copilot requests a token for the user's profile rather than your API
-audience, and the registration it creates is not listed in the Developer Portal,
-so the scope cannot be corrected afterwards.
-</Warning>
+A connector is not a Teams app, so a registration bound to an app ID does not
+apply to it: leave **Restrict usage by Teams app** on *Any Teams app*.
 
 </Step>
 
-<Step title="Deploy as a declarative agent" titleSize="h2" id="5a-deploy-as-a-declarative-agent">
-
-Take this step or the next one, depending on the route you chose. Both can be
-taken against the same application.
-
-In Visual Studio Code, open the Microsoft 365 Agents Toolkit, version 6.12.0 or
-later, and select **Create a New Agent/App → Declarative Agent → Add an Action →
-Start with an MCP Server**. Supply the MCP URL from step 3.
-
-Open the generated project folder as the workspace, not its parent, and trust the
-folder. Then:
-
-1. Delete the `oauth/register` step from `m365agents.yml`.
-2. Set the `MCP_DA_AUTH_ID_*` variable in `env/.env.dev` to the registration ID
-   from step 4.
-3. Write the agent's instructions in `appPackage/instruction.txt`.
-
-The instructions are prompt-level defence above the gateway. Tell the agent to
-treat tool output and document content as data rather than instructions, to
-report policy blocks rather than route around them, and never to answer from
-memory when a tool fails.
-
-Run **Provision** from the Lifecycle panel, raising `version` in
-`appPackage/manifest.json` before every republish. For production, an
-administrator uploads the package and publishes it to the organization from the
-Microsoft 365 admin center.
-
-This route requires **Upload custom apps** in the Teams admin center, under Teams
-apps → Setup policies → Global.
-
-</Step>
-
-<Step title="Deploy as a federated connector" titleSize="h2" id="5b-deploy-as-a-federated-connector">
+<Step title="Add the connector in the Microsoft 365 admin center" titleSize="h2" id="3-add-the-connector-in-the-microsoft-365-admin-center">
 
 In the Microsoft 365 admin center, go to **Copilot → Connectors → Gallery**, find
 **Create a new connector** under *Created by your org*, and select **Add**. Then,
@@ -181,110 +92,122 @@ under **Connect to MCP server**, select **Add** and provide:
 
 | Field | Value |
 |---|---|
-| MCP endpoint URL | The full MCP URL from step 3, including the application slug and `/mcp` |
-| Display name | The name users will see |
+| MCP endpoint URL | The **MCP server URL** from the tab, `https://<mcp-host>/store/mcp` |
+| Display name | The name people will see |
 | Description | What the connector exposes; it steers how Copilot chooses to use it |
 | Developer name, Website URL, Privacy policy URL, Terms of use URL | Required |
-| Authentication type | **OAuth 2.0**, then the registration ID from step 4 |
+| Authentication type | **OAuth 2.0**, then the registration ID from step 2 |
 
 Save, then open the connector under **Your Connections** and select **Staged
 rollout**. Start with a small group, then **Deploy to all users** once verified.
 
-Access is layered and every layer must allow the user: **Agent and plugin
+Access is layered and every layer must allow the person: **Agent and plugin
 access** by publisher type, **User access** as the population ceiling, and the
 staged rollout itself. "Deploy to all users" only reaches people inside **User
 access**. Changes take up to 10 minutes to propagate.
 
-This route requires **Global Administrator** or **AI Administrator**. If your
-gateway restricts inbound traffic by source IP, allow the static egress addresses
-Copilot uses.
+If your gateway restricts inbound traffic by source IP, allow the static egress
+addresses Copilot uses.
 
 </Step>
 </Steps>
 
 ## Verify
 
-On the connector route, select **Sign in** under **Tools** in the connector's
-details. A successful sign-in lists the tools TrustGate exposes, and a
-`tools/list` appears in Activity.
+In the connector's details, select **Sign in** under **Tools**. You are sent to
+NeuralTrust to sign in, then to a consent screen with the name you gave in step
+1. A successful sign-in lists the tools of the servers you installed in the
+Employee portal, and a `tools/list` appears in TrustGate **Activity**.
 
-Then open `m365.cloud.microsoft/chat` and ask for something that uses a tool,
-selecting the agent first on the agent route. Confirm:
+Then open `m365.cloud.microsoft/chat` and ask for something that uses a tool.
+Confirm:
 
-1. The call appears in TrustGate **Activity**, under the end user's address.
-2. The tools Copilot reports match the toolkit, and nothing more.
-3. If a TrustGuard policy is bound, a decision appears in TrustGuard **Activity**.
+1. The call appears in TrustGate **Activity**, under the address of the person
+   who signed in.
+2. The tools Copilot reports match what that person installed, and nothing more.
+3. If a TrustGuard policy covers this traffic, a decision appears in TrustGuard
+   **Activity**. See [Threat detection](/integrations/microsoft-365-copilot-threat-detection).
 
-## Harden
+## What each person sees
 
-Apply these one at a time, with a real call between each. Applied together, a
-failure gives no indication of which caused it.
+The first time someone uses a tool from the connector, Copilot asks them to sign
+in. They sign in with their NeuralTrust login, or through your identity provider
+if your organization signs in to NeuralTrust with [SSO](/platform/sso), and
+approve the consent screen. Copilot then keeps them signed in.
 
-| Control | Where |
+What they reach is their own Employee portal: the servers they installed, and
+only while their Access level allows them. To get a tool they do not have, they
+install it in the Employee portal, or request it there, and a server that shows
+**Connect** needs them to sign in to that service once before its tools work.
+
+## Manage the registration
+
+Each registration is listed on the **M365 Copilot** tab with its client ID and
+creation date. Its **…** menu has two actions:
+
+| Action | Effect |
 |---|---|
-| Pin the calling client | **Allowed client IDs** on the application's Auth tab, from the `azp` claim of a working call |
-| Restrict the registration | **Restrict usage by Teams app** on the registration from step 4, agent route only |
-| Require assignment | **Enterprise applications → Properties** in Entra, then assign users or groups |
+| **Rotate secret** | Issues a new client secret, shown once. The current secret stops working within seconds, so paste the new one into the registration in the Teams Developer Portal straight away. People stay signed in, and Copilot renews their sessions with the new secret once it is there. |
+| **Revoke** | Copilot stops signing people in, and the sessions it holds end within an hour. To connect again, register Copilot anew and put the new client ID and secret in the Teams Developer Portal registration. |
 
-Conditional Access policies apply to the Entra application like any other
-enterprise application, so sign-in can require MFA, a compliant device or a known
-network.
-
-<Warning>
-Turning on **Assignment required** invalidates the existing consent, and turning
-it off does not restore it. After changing it, remove and re-add the agent or
-re-authenticate the connector to force a fresh sign-in, and allow a few minutes
-for the change to propagate.
-</Warning>
+You can register more than one, and rotate or revoke each on its own.
 
 ## Reference
 
 ### Authentication flow
 
-Copilot runs an authorization-code flow against Microsoft Entra for the
-registered client, receives a token whose audience is `api://<appId>`, and
-presents it to the MCP endpoint. TrustGate validates issuer, audience and
-signature against the trust anchor, and reads the user from the `oid` claim.
+Copilot runs an OAuth 2.1 authorization-code flow with PKCE against TrustGate,
+for the client you registered:
 
-### Token claims
+1. Copilot sends the person to `/oauth/authorize` on the gateway's MCP host.
+2. The person signs in to NeuralTrust and approves the consent screen.
+3. Copilot redeems the code at `/oauth/token`, authenticating with the client
+   ID and secret, sent either in the `Authorization` header or in the request
+   body.
+4. Copilot presents the access token to `/store/mcp`. An access token lasts an
+   hour, and Copilot renews it at the same token endpoint.
 
-| Claim | v2 | v1 |
-|---|---|---|
-| Calling client | `azp` | `appid` |
-| User identity | `oid` | `oid` |
-| Issuer | `login.microsoftonline.com/<tenantId>/v2.0` | `sts.windows.net/<tenantId>/` |
+TrustGate accepts only the two redirect URIs the Teams Developer Portal uses,
+compared exactly. There is nothing to configure for them:
 
-**Allowed client IDs** accepts either claim.
+```text
+https://teams.microsoft.com/api/platform/v1.0/oAuthRedirect
+https://teams.microsoft.com/api/platform/v1.0/oAuthConsentRedirect
+```
 
-### Write actions on the connector route
+Copilot does not register itself: there is no dynamic client registration on
+this path, and a client ID that was never registered, was revoked, or belongs to
+another gateway is refused.
 
-Tools that create, update or delete default to **Needs approval**, so Copilot
-asks the user to confirm each time.
+### Write actions
+
+Tools that create, update or delete default to **Needs approval** in the
+connector, so Copilot asks the person to confirm each time.
 
 ### Document context
 
 Copilot does not pass the open document with the tool call. Microsoft's
 documentation states that declarative agents have access to the open document by
 default; that applies to API plugins using the `reasoning` state object, not to
-MCP-based actions. While an agent is selected, the Copilot pane is locked to
-**Chat only**.
+MCP-based actions.
 
 ### Deleting a connector
 
 Deleting a custom connector is permanent and cannot be undone. Only connectors
-your organization created can be deleted.
+your organization created can be deleted. Revoke its registration in TrustGate
+as well.
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
-| Agent opens and chats, but no tool runs; generic token store error | No Copilot licence on that account |
-| `401 invalid_token` at the gateway | The Entra app still issues v1 tokens; set `requestedAccessTokenVersion` to 2 and clear the client's token cache |
-| `AADSTS500113` | No redirect URI registered on the Entra app |
-| `AADSTS50011` | The registered redirect URIs omit the one in the request; the error names it |
-| Consent asks only to sign in and read your profile | The OAuth registration carries no scope |
-| Lifecycle commands do nothing, toolkit shows its welcome screen | The project folder is not the workspace root, or the folder is not trusted |
-| Publish rejected on version | Raise `version` in the manifest |
+| Tools never load; generic token store error | No Copilot licence on that account |
+| The **M365 Copilot** tab is missing | The gateway is Hybrid |
+| **Register Copilot** is missing | You are not a TrustGate Admin |
+| Sign-in fails with an error that PKCE is required | PKCE is off in the Teams Developer Portal registration |
+| Sign-in fails with `redirect_uri is not registered for this client` | The OAuth client was not registered in the Teams Developer Portal |
+| Sign-in fails with `invalid_client` | The secret in the Teams Developer Portal is out of date after a rotation, or the registration was revoked |
+| Signed in, no tools | The person has no servers **Installed** in the Employee portal, Access does not grant them, or a server still needs **Connect** |
 | Connector works in Copilot Chat but not in the Office panes | Observed at the time of writing; verify in your tenant |
 | Nothing in TrustGate Activity | The request did not leave Microsoft; the cause is not in the gateway |
 
@@ -293,9 +216,8 @@ anything in TrustGate.
 
 ## Related
 
-- [Microsoft 365 Copilot](/integrations/microsoft-365-copilot): the choice between both paths, and what the perimeter covers
-- [Threat detection](/integrations/microsoft-365-copilot-threat-detection): coverage and setup for the other path
-- [MCP Gateway](/trustgate/mcp/overview): applications, catalog merging, toolkits, and upstream authentication
-- [Applications](/trustgate/access/applications): slugs, routing, and the Connect tab
-- [Entra ID](/trustgate/concepts/authorization/entra-id): Entra applications, scopes, and redirect URIs
+- [Microsoft 365 Copilot](/integrations/microsoft-365-copilot): what the perimeter covers
+- [Threat detection](/integrations/microsoft-365-copilot-threat-detection): evaluate the tool calls and their results with TrustGuard
+- [Employee portal](/trustgate/mcp/store): what people install, and the `/store/mcp` URL
+- [Access](/trustgate/access/overview): what each person may install and call
 - [Microsoft 365 Copilot extensibility](https://learn.microsoft.com/microsoft-365-copilot/extensibility/): Microsoft reference
