@@ -16,9 +16,10 @@ in the chart.
 ## Values cheat sheet
 
 The switches that matter most. In Hybrid, `global.products` is opt-in: set a
-product to `true` to run it. In External and Central it is opt-out: set a
-product to `false` to leave it out
+product to `true` to run it. In External and Central, TrustGate and TrustGuard
+are opt-out: set one to `false` to leave it out
 ([TrustGuard only](/neuraltrust/deployment/external#trustguard-only)).
+`dataPlane` is opt-in in every mode; see [data-plane API](#data-plane-api).
 
 | Value | Guidance | Effect |
 | --- | --- | --- |
@@ -26,7 +27,7 @@ product to `false` to leave it out
 | `global.controlPlane.domain` | Empty for NeuralTrust SaaS | A bare DNS suffix enrols this data plane into your own central control plane instead. |
 | `global.products.trustgate` | `true` to run TrustGate | Renders the TrustGate proxy and MCP data plane. Hybrid needs at least one product. |
 | `global.products.trustguard` | `true` to run TrustGuard | Renders the TrustGuard data plane. In Hybrid it calls the NeuralTrust-hosted Firewall unless `global.firewall.deploy: true`; see [Firewall](#firewall). |
-| `global.products.dataPlane` | `true` for the red-teaming shim | Renders the data-plane API. Needs no DataAgent and no config sync. |
+| `global.products.dataPlane` | `true` only for TrustTest red teaming | Renders the data-plane API, in any mode. Off unless set. Needs no DataAgent and no config sync. |
 | `global.postgresql.deploy` | **`false` in production** | `true` runs an in-cluster store, which is the proof-of-concept default. |
 | `global.redis.deploy` | **`false` in production** | Same for Redis. |
 | `agentgateway.configSync.existingSecret` | Reference your Secret | TrustGate config-sync token. Config sync is on by default in Hybrid — do not restate `enabled: true`. |
@@ -39,6 +40,7 @@ product to `false` to leave it out
 | `global.imageRegistryScope` | `all` | Also moves the OTel collector images onto `global.imageRegistry`. |
 | `global.autoGenerateSecrets` | `true` | Chart owns the credentials it can generate. |
 | `global.preserveExistingSecrets` | `false` | For GitOps: pre-create every Secret and set `true`. |
+| `global.proxy` | Only when egress goes through a proxy | Sends outbound calls through your corporate proxy — see [Corporate egress proxy](#corporate-egress-proxy). |
 | `global.observability.operationalTelemetry` | `false` by default; recommended `true` | TrustGate and TrustGuard export their own health traces and metrics — see [Operational telemetry](#operational-telemetry). |
 
 Leave `watchdog.enabled` off unless NeuralTrust asks you to enable it.
@@ -390,6 +392,26 @@ With two clusters active/passive, put one global LLM URL and one global MCP URL
 in front of both clusters' Ingress resources and configure those stable URLs in
 the console.
 
+## data-plane API
+
+The data-plane API (`data-plane-api`) serves TrustTest red teaming and
+evaluation. It is **opt-in in every mode**: it deploys only with
+`global.products.dataPlane: true`. The console does not need it. Runtime
+activity and requests are read through DataCore.
+
+<Note>
+TrustTest's platform integration is under review and may change or be removed
+in a future release. Deploy the data-plane API only if you run TrustTest red
+teaming from the console.
+</Note>
+
+<Warning>
+**External and Central installs that use TrustTest red teaming:** add
+`global.products.dataPlane: true` to your values before upgrading to keep the
+data-plane API. Without it, the upgrade removes it. Installs made with `ntctl`
+already record the setting, and `ntctl upgrade` keeps it running.
+</Warning>
+
 ## Firewall
 
 The Firewall holds the ML detectors TrustGuard calls. In every mode it is
@@ -550,6 +572,53 @@ especially on [OpenShift](/neuraltrust/deployment/openshift/overview). If GPU po
 stay Pending, `ntctl doctor` shows the scheduler's reason; check the GPU slots,
 taints, node labels, and the NVIDIA device plugin.
 
+## Corporate egress proxy
+
+If the cluster reaches the internet only through an HTTP(S) proxy, set
+`global.proxy`. The chart passes the proxy to every workload that calls out:
+console sign-in with your identity provider, LLM providers, the NeuralTrust-hosted
+Firewall, and telemetry to NeuralTrust.
+
+```yaml
+global:
+  proxy:
+    enabled: true
+    httpProxy: "http://proxy.corp.example:8080"
+    httpsProxy: "http://proxy.corp.example:8080"
+    noProxy: ".corp.example"
+```
+
+- **`noProxy` adds to the chart's list rather than replacing it.** The chart
+  always sends these direct:
+  - `localhost`, `.svc` and `.cluster.local`;
+  - the Kubernetes API server;
+  - the cloud metadata endpoints that workload identity gets its tokens from;
+  - every Service the chart creates. This one matters because its components
+    call each other by short Service name.
+- **List your internal destinations in `noProxy` by domain suffix,** for example
+  `.corp.example`. The proxy decision is made on the host name before DNS lookup,
+  so an IP range doesn't cover a name that resolves into it. The console's
+  Node.js runtime also ignores CIDR entries entirely.
+- **Node.js needs no extra setting.** The console runs on Node.js, and the chart
+  enables Node's proxy support for you.
+- **The proxy must allow your identity provider's sign-in hosts.** For Microsoft
+  Entra ID that is `login.microsoftonline.com` and `graph.microsoft.com`.
+
+If the proxy inspects TLS by re-signing traffic with a corporate CA, put that CA
+in a Secret under the key `ca.crt` and set `global.customCaCert`:
+
+```yaml
+global:
+  customCaCert:
+    enabled: true
+    secretName: corp-proxy-ca
+```
+
+Config sync, DataBridge and the telemetry collector each have their own CA
+setting, described in [Trusting a private control plane](#trusting-a-private-control-plane).
+Each of those settings replaces the system roots on its connection, so the bundle
+you give it must include the proxy's CA.
+
 ## Central control plane values
 
 These apply only on the **central** cluster, under `global.deploymentMode: saas`.
@@ -626,6 +695,23 @@ TrustGate listens on these ports by default:
 | LLM/proxy | `8081` |
 | MCP | `8082` |
 
+### TrustGate admin listener
+
+The admin API listens on every interface, over plain HTTP, unless you say
+otherwise. Behind an ingress or a mesh that terminates TLS that is fine; on its
+own it exposes the management API, and the admin tokens sent to it, on the
+network.
+
+| Variable | Effect |
+| --- | --- |
+| `SERVER_ADMIN_HOST` | Address the admin API binds to. Unset: every interface. `127.0.0.1` keeps it to the host or a sidecar. An IP or a host name, without a port. |
+| `SERVER_ADMIN_TLS_CERT_FILE` | PEM certificate chain the admin API serves HTTPS with (TLS 1.2 or later). |
+| `SERVER_ADMIN_TLS_KEY_FILE` | The matching PEM private key. Set both or neither: one without the other stops the admin at boot. |
+
+With TLS on, plain HTTP on the same port gets no answer from the API, and the
+console's `AGENTGATEWAY_URL` must use `https://`. Point liveness and readiness
+probes at HTTPS too.
+
 ### TrustGate data-plane environment
 
 Optional variables you may set on the TrustGate proxy and MCP pods, beyond what the
@@ -637,7 +723,27 @@ chart and the wizard generate.
 | `PLAYGROUND_TOKEN_PUBLIC_KEYS` | Usually empty in Hybrid | RS256 public keys that verify playground and diagnostics tokens minted by the control plane; a bare PEM or a JSON array of `{kid, pem}`. Falls back to `ADMIN_M2M_PUBLIC_KEYS` when unset. Config-sync data planes also receive these keys in the snapshot. |
 | `PROXY_SERVE_HYBRID_GATEWAYS` | Leave the default | Whether this proxy serves gateways entitled as `data_plane=hybrid`. Defaults to the value of `CONFIG_SYNC_DATA_PLANE_ENABLED`, so a config-sync data plane serves them and a hosted proxy answers **421** for them instead. Set `true` only on a customer-run data plane that is not DB-less. |
 | `PROVIDER_ALLOW_PRIVATE_NETWORKS` | Leave unset on your own install | Whether gateways may reach model providers and guardrail services such as Azure Content Safety on private, loopback or link-local addresses. Defaults to `true`, because a self-run gateway normally reaches your private model hosts and private endpoints. Set `false` if people you do not fully trust can configure gateways, so they cannot aim TrustGate at your internal network. |
+| `PROVIDER_MAX_RETRIES` | Leave the default | How many more times a failed provider call is sent to the same registry. Defaults to `0`: each retry is a request the provider may bill, and client SDKs already retry on their own. When raised, it applies to transport errors, `5xx`, `429` and `408`; a call that timed out on the gateway's side is never retried on the same registry. Moving on to another registry is the application's [fallback](/trustgate/llm/routing#fallback). |
 | `MODEL_ARMOR_ALLOW_AMBIENT_IDENTITY` | Leave unset on your own install | Whether Model Armor policies may authenticate as the gateway's own cloud identity (Workload Identity, application default credentials or service-account impersonation) instead of a service-account key. Defaults to `true`. Set `false` under the same condition as above, so nobody who configures a gateway can borrow its identity. |
+
+### Access log
+
+At the default `LOG_LEVEL` (`INFO`) every TrustGate plane writes one `http access` line per
+request: method, path, status, duration, client IP and request id, and — on
+the proxy, MCP and agent planes — who sent it:
+
+| Field | Contents |
+| --- | --- |
+| `gateway_id`, `consumer_id` | The gateway and the application the request entered. |
+| `auth_id`, `auth_method` | The credential that authenticated it, and how: `api_key`, `oauth2`, `oidc`, `mtls`. |
+| `principal_subject`, `principal_method` | Who it runs as: a token's subject, a personal key's owner, or the application key's name. |
+| `client_id` | For a token, the client it was issued to (`azp`, else `client_id`). |
+| `trace_id` | The gateway's own id for the request, returned as `X-AG-Trace-Id`; search it in **Activity**. |
+| `client_trace_id` | The trace id of the caller's `traceparent`, when it sent a valid one: the trace to look in on your side. |
+
+Every value comes from the verified credential, never from a header. Emails are
+not logged; telemetry carries them. Use `LOG_FORMAT=json` to ship the lines to a
+log pipeline.
 
 ## Related
 
