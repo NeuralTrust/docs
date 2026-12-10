@@ -95,36 +95,78 @@ curl -fsSLO https://github.com/NeuralTrust/docs/raw/main/examples/kong/kong/plug
 cd ../../..
 ```
 
-Every Kong node that proxies traffic needs the folder on its Lua path and the
-plugin enabled. With Docker, build an image from the
+Every Kong node that proxies traffic needs the folder on its Lua path, the
+plugin enabled, and three settings:
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `plugins` | `bundled,neuraltrust-trustguard` | Loads the plugin next to Kong's own |
+| `lua_ssl_verify_depth` | `3` | Kong's default, `1`, accepts one intermediate certificate. With a longer chain, such as Let's Encrypt's or a TLS-inspecting proxy's, every evaluation fails with `unable to get local issuer certificate` and guarded routes answer **503** |
+| `nginx_http_client_body_buffer_size` | `10m` | Kong 3.4 cannot read a request body larger than the buffer, 8 KB by default, so long conversations get **503** in `fail_mode=closed`. Kong 3.9 and 3.14 read larger bodies from disk, and the setting does no harm there |
+
+Each setting is a `kong.conf` key, or a `KONG_` environment variable with the
+name in upper case, such as `KONG_LUA_SSL_VERIFY_DEPTH=3`.
+
+<Tabs>
+<Tab title="Docker">
+Build an image from the
 [`Dockerfile`](https://github.com/NeuralTrust/docs/raw/main/examples/kong/Dockerfile)
 next to the `kong` folder:
 
 ```dockerfile
-FROM kong/kong-gateway:3.14
+ARG KONG_IMAGE=kong/kong-gateway:3.14
+FROM ${KONG_IMAGE}
 COPY kong/plugins/neuraltrust-trustguard /usr/local/share/lua/5.1/kong/plugins/neuraltrust-trustguard
 ENV KONG_PLUGINS=bundled,neuraltrust-trustguard
+ENV KONG_LUA_SSL_VERIFY_DEPTH=3
 ENV KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE=10m
 ```
 
-For Kong OSS, use `FROM kong:3.9`. On a package install, copy the folder to the
-same path and set `plugins = bundled,neuraltrust-trustguard` and
-`nginx_http_client_body_buffer_size = 10m` in `kong.conf`. On Kubernetes, mount
-the two files from a ConfigMap as described in Kong's
-[custom plugin guide](https://developer.konghq.com/custom-plugins/). In hybrid
-mode, the control plane needs the plugin too: on Konnect, upload `schema.lua`
-as a custom plugin; on self-managed hybrid, install it on the control plane and
-every data plane.
+```bash
+docker build -t kong-trustguard .                              # Kong Gateway Enterprise
+docker build --build-arg KONG_IMAGE=kong:3.9 -t kong-trustguard .   # Kong OSS
+```
+</Tab>
+<Tab title="Package">
+Install Kong from its package on one of the distributions that Kong lists in
+its [installation guide](https://developer.konghq.com/gateway/install/). Kong
+OSS 3.9 packages exist only for those. On Debian 13, for example, the Debian
+package depends on `libpcre3`, which Debian 13 no longer ships. On other
+systems, use the Docker image.
 
-The body buffer setting matters on older Kong versions such as 3.4, which
-cannot read a request body larger than the buffer (8 KB by default). Long
-conversations would then get **503** in `fail_mode=closed`. Kong 3.9 and 3.14
-read larger bodies from disk, and the setting does no harm there.
-
-Restart Kong, then confirm the plugin is loaded:
+Then, on every node:
 
 ```bash
-curl -s http://localhost:8001 | jq '.plugins.available_on_server["neuraltrust-trustguard"]'
+sudo cp -r kong/plugins/neuraltrust-trustguard /usr/local/share/lua/5.1/kong/plugins/
+sudo tee -a /etc/kong/kong.conf >/dev/null <<'EOF'
+plugins = bundled,neuraltrust-trustguard
+lua_ssl_verify_depth = 3
+nginx_http_client_body_buffer_size = 10m
+EOF
+```
+
+If `/etc/kong/kong.conf` does not exist, copy it from
+`/etc/kong/kong.conf.default` first. If it already sets `plugins`, add
+`neuraltrust-trustguard` to that line instead.
+</Tab>
+<Tab title="Kubernetes">
+Mount the two files from a ConfigMap as described in Kong's
+[custom plugin guide](https://developer.konghq.com/custom-plugins/), and set
+`KONG_PLUGINS`, `KONG_LUA_SSL_VERIFY_DEPTH`, and
+`KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE` on the proxy container.
+</Tab>
+</Tabs>
+
+In hybrid mode, the control plane needs the plugin too: on Konnect, upload
+`schema.lua` as a custom plugin; on self-managed hybrid, install it on the
+control plane and every data plane. `lua_ssl_verify_depth` matters on the data
+planes, which call TrustGuard.
+
+Restart Kong, then confirm the plugin is loaded. The Admin API answers `200`,
+or `404` if Kong did not load it:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8001/schemas/plugins/neuraltrust-trustguard
 ```
 </Step>
 
@@ -300,7 +342,7 @@ reads `status` from the body:
 | `api_key` | | Required. A vault reference such as `{vault://env/trustguard-api-key}` |
 | `trustguard_url` | `https://trustguard.neuraltrust.ai` | `{TRUSTGUARD_BASE_URL}`. `/v1/evaluate` is appended |
 | `timeout` | `10000` | Milliseconds per evaluation |
-| `ssl_verify` | `true` | Verifies the TrustGuard certificate against `lua_ssl_trusted_certificate` |
+| `ssl_verify` | `true` | Verifies the TrustGuard certificate against `lua_ssl_trusted_certificate`, up to `lua_ssl_verify_depth` intermediates. See [step 2](#2-install-the-plugin-on-kong) |
 | `fail_mode` | `closed` | See [Failure behavior](#failure-behavior) |
 | `evaluate_input` / `evaluate_output` | `true` | Evaluate requests and responses |
 | `protocol` | `auto` | JSON-RPC 2.0 bodies go as `mcp`, others as `llm`. Or force `llm` or `mcp` |
@@ -369,7 +411,8 @@ route with `evaluate_output: true`.
 Set `trustguard_url` to the URL of your TrustGuard data plane. The plugin
 verifies the certificate. For a private CA, add it to Kong's trust store, for
 example `KONG_LUA_SSL_TRUSTED_CERTIFICATE=system,/etc/kong/ca.pem`, and restart
-Kong.
+Kong. If the chain from your certificate to the CA has more intermediates than
+`lua_ssl_verify_depth`, raise it.
 
 ### Troubleshooting
 
@@ -378,6 +421,7 @@ Kong.
 | `allow` with no findings for everything | No policy is attached to the collector, or the policy has no rules for that phase. See step 1 |
 | Kong does not start: `plugin 'neuraltrust-trustguard' not enabled` | `neuraltrust-trustguard` is missing from `KONG_PLUGINS` / `plugins` |
 | Every call gets **503** | Read `X-TrustGuard-Failure` or the Kong error log: `http_401` (wrong key), `callout_failed` (no egress, DNS, or TLS), `rate_limited_burst` |
+| **503** with `callout_failed: 20: unable to get local issuer certificate` | `lua_ssl_verify_depth` is Kong's default, `1`, and the certificate chain is longer. Set it to `3`, as in [step 2](#2-install-the-plugin-on-kong). For a private CA, also add it to `lua_ssl_trusted_certificate` |
 | **503** `oversize_or_unreadable` on long conversations | An older Kong, such as 3.4, without `nginx_http_client_body_buffer_size`, or a body over `max_body_bytes` |
 | `http_401` with a vault reference | The environment variable is missing on that node, or the reference is not the whole field value |
 | `http_400` "llm requires at least one of input, messages, …" | An MCP body sent with `protocol: llm`. Use `auto` or `mcp` |
