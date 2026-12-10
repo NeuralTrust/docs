@@ -1,0 +1,403 @@
+---
+title: "Orca"
+description: "Evaluate agent launches, the prompts Orca submits to agents, and agent tool calls with the TrustGuard plugin for Orca, and govern MCP tools and their results with the TrustGate Employee portal"
+---
+
+[Orca](https://orca.dev) is an open-source (MIT) agent IDE from Stably AI. It runs many coding agents
+(Claude Code, Codex, Gemini CLI, Cursor CLI, GitHub Copilot CLI, and any other CLI agent) side by side in
+isolated Git worktrees, and its orchestration layer lets a coordinator agent hand tasks to worker agents.
+
+Orca does not call a model itself. Each agent is the vendor's own CLI, signed in with the developer's own
+account, so Orca is the place where agents are started and coordinated, not the place where prompts are
+sent to a model. NeuralTrust attaches in two main places, plus optional ones:
+
+- **In Orca.** One [TrustGuard plugin for Orca](https://github.com/NeuralTrust/trustguard-orca-plugin) evaluates
+  agent launches, the prompts that Orca, the `orca` CLI, automations, and orchestration submit to any terminal
+  agent, and every agent tool call, MCP calls included. It blocks tool calls for Claude Code and monitors them
+  for other agents.
+- **At the tools.** Orca keeps one MCP server list for every agent on a host. Add the TrustGate
+  [Employee portal](/trustgate/mcp/store) there once: each person signs in and their agents get the MCP tools
+  they installed. With a TrustGuard policy on the gateway, every MCP tool call and tool result is checked there,
+  for any agent and without a local plugin.
+- **Optional.** A team-wide [TrustGate MCP application](/trustgate/mcp/overview) instead of the portal, the
+  NeuralTrust coding-agent plugins for prompts a person types and chat-mode sessions, and a TrustGate LLM
+  application for model traffic.
+
+## NeuralTrust controls
+
+| Product | Scope | Controls |
+| --- | --- | --- |
+| **[TrustGuard](/trustguard/overview): Orca plugin** | Evaluates agent launches, the prompts Orca submits to agents (`orca terminal send`, the CLI, automations, orchestration dispatches, launch and task prompts), and agent tool calls, against the policy of an **Application** collector. | Monitor · Block (tool-call block for Claude Code only) · Redact on prompts |
+| **[TrustGate](/trustgate/overview): Employee portal** | Gives each person's agents in Orca the MCP tools that person installed, through one fixed URL, and runs a [TrustGuard policy](/trustgate/policies/trustguard-guardrail) on MCP requests and responses. | Tool availability per person and Access level · sign-in or personal key · TrustGuard on MCP requests and responses · per-tool rate limits |
+| **[TrustGate](/trustgate/overview): MCP or LLM application** *(optional)* | Exposes the MCP registries an admin bound to an application to every agent in Orca, and can proxy an agent's model traffic. | Tool availability · application authentication · TrustGuard on MCP requests and responses · per-tool rate limits · model routing and guardrails |
+| **[TrustGuard](/trustguard/overview): agent plugins** *(optional)* | Evaluate prompts a person types, chat-mode sessions, commands, tool calls, and tool results inside each agent against an organization [policy](/trustguard/concepts/policies). | Monitor · Block · Ask on tool calls (Claude Code, Cursor, GitHub Copilot) |
+
+<Warning>
+Use separate credentials. TrustGuard uses a `tgk_…` [collector](/trustguard/concepts/collectors) key.
+TrustGate authenticates MCP and LLM applications with OAuth2 or an `ag_…` API key, and the Employee portal with
+the person's sign-in or personal key. A `tgk_…` key does not authenticate MCP or model traffic.
+</Warning>
+
+## Before you start
+
+| Requirement | Notes |
+| --- | --- |
+| Orca **1.4.248 or later** | Required for the Orca plugin (plugin hooks). The agent plugins and TrustGate MCP work with any Orca version. |
+| Egress to `{TRUSTGUARD_BASE_URL}` | The console shows the [base URL](/trustguard/api/evaluate#base-url) for your workspace. Calls come from the machine that runs the agent. |
+| An **Application → REST API** collector | For the Orca plugin. Create its `tgk_…` key on **Auth** and assign a policy on **Policies**. |
+| TrustGate **Employee portal** access | Every gateway has one. Each person needs a NeuralTrust login (the **Employee** role is enough) or your identity provider, and the MCP servers they need installed in their portal, within their Access level. |
+| A **TrustGuard** policy on the gateway | **Policies → Library → TrustGuard**, with a TrustGate collector. Needed for TrustGuard on MCP requests and responses. See [TrustGuard policy](/trustgate/policies/trustguard-guardrail). |
+| One collector per agent type | Only for the optional agent plugins. **Agent Security → Collectors → Catalog → Coding agents**: Claude Code, Codex, Cursor, Gemini CLI, Kiro, Google Antigravity, GitHub Copilot. Create each `tgk_…` key on **Auth** and assign a policy on **Policies**. |
+| An [MCP application](/trustgate/mcp/overview) | Only for the optional team-wide setup. Bind the registries, then copy the endpoint from its **Connect** tab. |
+
+Create every policy in **Observe** mode first. Observe records decisions in **Activity** without
+enforcing them. Review them, then switch to **Enforce**. See [Policies](/trustguard/concepts/policies).
+
+Agents can run on the developer's machine, on an SSH host, in WSL, or on a paired Orca server. The plugin
+configuration and binaries have to exist **where the agent runs**.
+
+## 1. Install the TrustGuard plugin for Orca
+
+The TrustGuard plugin for Orca is the main control. It is installed once in Orca and covers every agent that
+Orca runs in a terminal. Orca runs hooks from plugins before it acts, and the plugin uses them to call
+[`POST /v1/evaluate`](/trustguard/api/evaluate).
+
+On Linux, Orca stores plugin secrets only when an OS key store is available (for example GNOME Keyring or
+KWallet). Without one, saving the key fails.
+
+1. In Orca, install the plugin and approve its capabilities (its own settings and secrets, and reading your
+   workspaces). Orca prints a fingerprint; re-run the command with `--approve <fingerprint>`:
+
+   ```sh
+   orca plugin install NeuralTrust/trustguard-orca-plugin
+   ```
+2. Open the plugin's **TrustGuard** panel and save the `tgk_…` collector key. Orca stores it in its encrypted
+   plugin secrets.
+3. Under the plugin in Orca's **Settings**, turn on **Evaluate agent tool calls** to evaluate tool calls, MCP
+   calls included. It is off by default, so agents that also run a NeuralTrust plugin are not evaluated twice.
+   Optionally change **TrustGuard base URL** (default `https://trustguard.neuraltrust.ai`; the **Connection**
+   tab of the collector shows yours), the fail mode, and the session scope.
+4. Start an agent in a worktree and send it a task through `orca terminal send` or `orca orchestration`.
+
+Orca stops waiting for a hook after 2 seconds. The plugin's evaluate timeout (default 1.7 s) is lower than that.
+A timeout, network error, `429`, or `5xx` follows the plugin's **If TrustGuard cannot evaluate** setting, which
+**defaults to closed**: the action is refused, so a latency spike becomes a denial. Set it to `open` if
+availability matters more than enforcement. Each prompt or tool
+call is sent with its own `session_id` by default; **TrustGuard session per** `terminal` groups one terminal's
+events instead. Without a saved key the plugin allows everything and logs a warning.
+
+### What the plugin evaluates
+
+| Orca hook | What it sees | What the plugin does |
+| --- | --- | --- |
+| `agent.prompt.before` | Text sent to a running agent by `orca terminal send`, an orchestration dispatch, or a task prompt. A prompt a person types is never hooked. | Evaluates it as an LLM input (`protocol: llm`, `direction: input`). **Block** refuses the send (Orca returns `denied_by_plugin`). **Transform** (DLP) submits the masked text instead. **Ask** is treated as set by **When the verdict is Ask** (deny by default). |
+| `agent.launch.before` | The command and environment of an agent about to start. For agents that take the prompt on the command line (Claude Code, for one) the launch prompt is part of this command, and Orca does **not** run `agent.prompt.before` for it. | Evaluates the trailing prompt of the command as an LLM input and refuses the launch on **Block**. Optionally adds the TrustGate variables (see **Model traffic through TrustGate**) for Claude Code and Gemini CLI on local workspaces. |
+| `agent.tool.before` / `agent.tool.after` | Tool calls the agent reports. Off by default (agents that have a NeuralTrust plugin would be evaluated twice); turn on **Evaluate agent tool calls**. | Evaluates the command (`protocol: all`, `{ "input": "<command>" }`) or MCP call (`protocol: mcp`, `tools/call`), and the result (`direction: output`). Only Claude Code waits for the answer, so only Claude Code can be blocked; for other agents the call is monitor-only. |
+
+The plugin runs on the desktop machine, so it does not see agents on SSH, WSL, or paired-server workspaces,
+and Orca runs these hooks only for agents in terminals. An agent that Orca opens as a **chat** (structured Chat UI)
+is never hooked: Orca does not call `agent.launch.before`, `agent.prompt.before`, or `agent.tool.*` for it, and
+`orca terminal send` to a chat is refused by Orca. Bots were not tested.
+
+Tool calls are evaluated even when the prompt that caused them was typed by a person, because the hook is on the
+tool call. A prompt a person types is not evaluated by this plugin.
+
+### Example: five agents in Orca
+
+Claude Code, Codex, Gemini CLI, Cursor, and GitHub Copilot run in Orca terminals. The plugin is installed once in
+Orca and covers all five:
+
+| What happens | Hook | Result |
+| --- | --- | --- |
+| A task from a GitHub issue starts Codex with an injection in the issue text | `agent.launch.before` | Blocked; Codex does not start |
+| Claude, as coordinator, dispatches a task to Gemini through Orca's orchestration | `agent.prompt.before` (programmatic input, per Orca's hook spec) | Blocked; Gemini never receives it, Claude gets the refusal |
+| A script runs `orca terminal send` to Cursor | `agent.prompt.before` | Evaluated; blocked on **Block** |
+| Claude calls an MCP tool with an injection or sensitive data | `agent.tool.before` | Denied; Claude sees the reason |
+| Codex or Gemini runs a command or an MCP tool | `agent.tool.before` | Evaluated and logged, not blocked (Orca only reports these) |
+| One agent writes a file, commit, or issue that another agent reads | `agent.tool.after` on the reader | Detected and logged, not blocked |
+| A person types into Gemini's tab, or opens an agent as a chat | none | Not seen; use the agent's own plugin |
+
+<Warning>
+Open the agent as a terminal before you rely on this plugin. In Orca, go to **Settings → Agents → Open agents as**
+and choose **Terminal** (or set **Open Claude as: CLI**). For a single launch, pass `--surface terminal` to
+`orca worktree create --agent …` or `orca agent launch --agent …`. Chats that already exist stay chats.
+For Claude Code chats, install the [Claude Code plugin](/integrations/claude-code) instead: Orca's Claude
+chats run Claude Code with the user, project, and local settings, so its hooks fire there too. If Orca runs the chat
+with an Orca-managed Claude account (`CLAUDE_CONFIG_DIR` is set), `~/.claude` is not read; use the project or the
+macOS managed-settings file.
+</Warning>
+
+For other agents opened as chats, install their own NeuralTrust plugin where one exists (see **The agents' own plugins**, for example
+[Gemini CLI](/integrations/gemini-cli) or [GitHub Copilot](/integrations/github-copilot)), or route their model and
+MCP traffic through TrustGate (section 2 and **Model traffic through TrustGate**), which applies regardless of the mode.
+
+<Tip>
+Recommended setup: open agents as terminals, use the Orca plugin as the main control, and connect the
+Employee portal (section 2) for MCP tools. Add the agents' own
+plugins (optional) for people who use Chat mode and for prompts people type. A Claude Code plugin in report-only mode only
+flags a prompt (`UserPromptSubmit says: TrustGuard flagged (report-only): jailbreak`); switch it to block to enforce.
+</Tip>
+
+## 2. Connect the TrustGate Employee portal
+
+The [Employee portal](/trustgate/mcp/store) is the self-service side of TrustGate. Every gateway has one. A
+person installs the MCP servers they are allowed, connects their own accounts, and their agents reach those tools
+through one fixed MCP URL, the same for everyone:
+
+```text
+https://<mcp-host>/store/mcp
+```
+
+On SaaS this looks like `https://default-xxxx.mcp.neuraltrust.ai/store/mcp`. No application is needed: the tools an
+agent sees are the ones that person installed, bounded by their [Access](/trustgate/access/overview) level. This
+is the recommended way to give developers' agents in Orca governed MCP tools.
+
+1. In Orca, open **Settings → MCP servers → Add a server → Custom server**.
+2. Paste the portal URL `https://<mcp-host>/store/mcp`.
+3. Choose **Sign in** and sign in with your NeuralTrust login or your identity provider. Orca signs in once and
+   every agent uses that sign-in.
+4. Alternatively, for a setup that only sends headers, use **Edit details** and add your
+   [personal key](/trustgate/mcp/store#personal-key) (created under **Personal key** in the portal's header).
+   `x-api-key` and `Authorization: Bearer` are accepted too. Personal keys exist only on SaaS gateways.
+
+   ```text
+   X-AG-API-Key: <personal-key>
+   ```
+5. Under **Agents** and **Workspaces** on the server's page, choose which agents and projects get it.
+
+The agent then lists one server with the person's tools, under the name you gave it in Orca and its tool count (for
+example **NeuralTrust**, 98 tools, in Claude Code's `/mcp`). Installing, connecting, or losing a server in the portal updates
+the list without changing Orca. Changes in Orca apply to new sessions: a terminal agent that is already running
+keeps the servers it started with.
+
+### TrustGuard on MCP requests and responses
+
+TrustGate can run a [TrustGuard policy](/trustgate/policies/trustguard-guardrail) on MCP traffic. On the
+**request** leg it sees the tool name and arguments before they reach the MCP server; on the **response** leg it
+sees the tool result before it reaches the agent. **Request & Response** is the default direction. Because the
+check runs at the gateway, it applies to every agent in Orca that uses the TrustGate server, without a local plugin.
+
+A blocked call reaches the agent as a tool error that says the request was blocked by security policy, with the
+finding, for example:
+
+```text
+Request blocked by security policy: malicious_prompt (Indirect Prompt Injection)
+```
+
+Example: an agent is asked to summarize a ticket from an issue tracker through the portal. Listing the tickets
+works, but the ticket body contains instructions aimed at the agent. TrustGuard flags the tool result as an
+indirect prompt injection and TrustGate refuses it, so the text never reaches the agent. The agent reports the
+block instead of acting on the injected instructions. This is the central way to block an injected tool result in
+Orca, which the Orca plugin can only monitor.
+
+<Note>
+The TrustGuard policy only sees tools reached through TrustGate. MCP servers configured directly in an agent,
+and built-in tools such as shell, file, and web fetch, are covered by the Orca plugin (section 1).
+</Note>
+
+## How the two combine
+
+| Traffic | Controlled by |
+| --- | --- |
+| MCP tools reached through TrustGate | **TrustGate**: which tools exist, who can call them, rate limits, and TrustGuard on requests and responses. Blocks for every agent. |
+| Everything that does not go through the gateway: shell commands, file reads and writes, web fetch, MCP servers not behind TrustGate, prompts Orca, the CLI, or orchestration submit, and agent launches | **Orca plugin**: blocks prompts and launches for every terminal agent, and tool calls for Claude Code; monitors tool calls for other agents. |
+
+If both are on, a tool call to a TrustGate server is checked twice: first by the Orca plugin's
+`agent.tool.before`, then by TrustGate. Prompts a person types and chat-mode sessions are seen by neither the Orca
+plugin nor the gateway (except their MCP calls); use the agents' own plugins for those.
+
+## Optional: other ways to connect
+
+### MCP application
+
+Use an [MCP application](/trustgate/mcp/overview) instead of the Employee portal when an admin should decide the
+tool surface for a whole team, a bot, or a shared host: the agents see what an admin bound to the application,
+not what each person installed. The same TrustGuard policy can cover it.
+
+1. In Orca, open **Settings → MCP servers → Add a server → Custom server**.
+2. Paste the TrustGate endpoint from the application's **Connect** tab:
+
+   ```text
+   https://<mcp-host>/<application-slug>/mcp
+   ```
+
+3. For an OAuth application, choose **Sign in**. Orca signs in once and every agent uses that sign-in.
+4. For an API-key application, use **Edit details** and add the header. Orca stores header values itself and
+   does not write them into an agent's settings file.
+
+   ```text
+   X-AG-API-Key: ag_…
+   ```
+
+   On a private (Hybrid) data plane, also add `X-AG-Gateway-Slug: <gateway-slug>`.
+5. Under **Agents** and **Workspaces** on the server's page, choose which agents and projects get it.
+
+Changes apply to new sessions. A terminal agent that is already running keeps the servers it started with.
+
+To inspect the host's list from a script, run `orca mcp list --json`. This works for the Employee portal too.
+
+<Note>
+A bot's access to the host's MCP servers is off by default. Turn on **Your MCP servers** in the bot's
+**Tools** to give it the TrustGate tools.
+</Note>
+
+### The agents' own plugins
+
+The Orca plugin does not see prompts a person types into an agent, agents opened as chats, or agents on SSH,
+WSL, or paired-server workspaces. The NeuralTrust plugin inside each agent covers those, and blocks tool calls and
+tool results (including ones that do not go through TrustGate) through the agent's own hooks. Install it as
+described on the agent's page; Orca launches the same CLI, so nothing Orca-specific is required.
+
+| Agent in Orca | Setup guide | Block | Ask |
+| --- | --- | :--: | :--: |
+| Claude Code | [Claude Code](/integrations/claude-code) | ✅ | ✅ on tool calls |
+| Codex | [Codex](/integrations/codex) | ✅ | ➖ warning only |
+| Cursor | [Cursor](/integrations/cursor) | ✅ | ✅ on tool calls |
+| GitHub Copilot | [GitHub Copilot](/integrations/github-copilot) | ✅ | ✅ on tool calls |
+| Gemini CLI | [Gemini CLI](/integrations/gemini-cli) | ✅ | see guide |
+| Kiro | [Kiro](/integrations/kiro) | ✅ | see guide |
+| Google Antigravity | [Google Antigravity](/integrations/antigravity) | see guide | see guide |
+
+Deploy enablement and the collector file through MDM or the agent's managed-settings file, not per
+developer, so a worktree or an extra Orca account cannot opt out.
+
+<Warning>
+Orca can give an account its own agent home: a Claude Code config folder per account, and a Codex home
+(`CODEX_HOME`) per extra account. A plugin installed only in `~/.claude` or `~/.codex` does not run in
+those homes. Use the system-level managed files from the agent guides, and check that hooks fire in every
+account you use. [VERIFY]
+</Warning>
+
+Orca's own status hooks are separate from these plugins and do not evaluate anything.
+
+### Model traffic through TrustGate
+
+Use this when you need gateway-level controls on the model request and response, or coverage for an agent
+that has no NeuralTrust plugin. It needs an **LLM application** with a registry that holds the provider
+credential. The agent authenticates to TrustGate with the application's `ag_…` key instead of its own
+sign-in, and TrustGate calls the provider with the registry's credential.
+
+| Agent | Variables | Notes |
+| --- | --- | --- |
+| Claude Code | `ANTHROPIC_BASE_URL=https://<llm-host>/<application-slug>`, `ANTHROPIC_AUTH_TOKEN=ag_…` | See [Route model traffic through TrustGate](/integrations/claude-code#route-model-traffic-through-trustgate). With `ANTHROPIC_BASE_URL` set, Claude Code skips server-managed settings: deploy the plugin enablement as a file. |
+| Gemini CLI | `GOOGLE_GEMINI_BASE_URL=https://<llm-host>/<application-slug>`, `GEMINI_API_KEY=ag_…` | API-key modes only. See [Gemini CLI](/integrations/gemini-cli#route-model-traffic-through-trustgate). |
+| Other agents | Their own base-URL setting | Any agent that accepts an OpenAI-compatible base URL can point at `https://<llm-host>/<application-slug>/v1`. See [Connect your application](/trustgate/llm/connect). |
+
+Where to set the variables in Orca:
+
+- **Settings → Agents**: each agent row has a default **Command**, **Arguments**, and environment, edited on
+  the host that runs the workspace.
+- The agent's own settings file, for example the `env` block of Claude Code's `settings.json`.
+- The Orca plugin (section 1), which adds the variables when it launches the agent. Set
+  **TrustGate LLM application URL** in its settings.
+
+<Warning>
+Do not use Orca's project **Environment variables** or **Secrets** for this. Orca does not
+accept `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` as project variable or secret names.
+</Warning>
+
+The key identifies the application, not the person. To name the person in Activity, send
+`X-NeuralTrust-End-User` as described in the agent guide.
+
+## Verify
+
+1. **Orca plugin (section 1).** Run `orca terminal list` and pick the handle whose title is the agent (for example
+   `✳ Claude Code`). From a different terminal, run `orca terminal send --terminal <handle> --text "<prompt>" --enter --json`
+   with a prompt that your policy blocks. Orca refuses it (`denied_by_plugin`) and the event appears in **Activity**
+   with `source.application = orca-plugin`. `orca plugin logs neuraltrust.trustguard` shows one line per hook:
+
+   ```text
+   agent.prompt.before agent=null kind=driving -> block/deny 128ms
+   agent.tool.before agent=claude tool=mcp__claude_ai_Claude_Docs__query -> allow/allow 78ms
+   ```
+
+   In the live test on macOS, blocks took 128–651 ms, benign prompts 170–364 ms, and tool calls 78–131 ms.
+2. **Employee portal (section 2).** In the agent, list its MCP servers (`/mcp` in Claude Code). The portal server
+   shows as connected with its tool count. Call a tool and confirm the call in
+   TrustGate **Activity**. Then call a tool whose arguments or result your TrustGuard policy blocks: the agent gets a
+   tool error that says `blocked by security policy`, with the finding.
+3. **Optional paths.** For an MCP application, list the servers and call a tool from a bound registry, as above.
+   For an agent plugin, send a harmless prompt in an Orca terminal and confirm the event in TrustGuard
+   **Activity** under that agent's collector; the smoke-test commands are in each agent guide.
+
+## Reference
+
+### Coverage
+
+| Surface | Orca plugin | TrustGate MCP (portal or application) | Agent plugin | TrustGate LLM |
+| --- | :--: | :--: | :--: | :--: |
+| Prompt typed by a person | ➖ never hooked by Orca | ➖ | ✅ Block | ✅ via guardrail |
+| Prompt submitted by Orca (`terminal send`, orchestration, launch prompt) | ✅ Block · Redact (launch prompt: Block) | ➖ | ✅ Block | ✅ via guardrail |
+| Model response | ➖ | ➖ | ➖ | ✅ via guardrail |
+| Tool call | ✅ Block (Claude Code) · Monitor (other agents) | ✅ availability, rate limits, TrustGuard Block (MCP via TrustGate) | ✅ Block (Ask where supported) | ➖ |
+| Tool result | Monitor (detected and logged, not enforced) | ✅ TrustGuard Block (MCP via TrustGate, any agent) | ✅ Block | ➖ |
+| Agent-to-agent via Orca orchestration | ✅ Block (programmatic input) | ➖ | ✅ Block (receiving agent) | ✅ via guardrail |
+| Agent-to-agent via files, commits, issues | Monitor | ✅ Block when read through a TrustGate MCP tool | ✅ Block as tool result | ➖ |
+| Agent opened as a chat | ➖ never hooked by Orca | ✅ if routed | ✅ Claude Code; other agents per their guide | ✅ if routed |
+
+What a surface can do depends on the agent: see its guide. The agent plugins do not evaluate model responses.
+Use a TrustGate LLM application with a guardrail on `request_response` for that.
+
+### Where policy applies
+
+| Point | Where it is enforced | Policy |
+| --- | --- | --- |
+| Prompt submitted by Orca, the CLI, or automation; agent launch | The Orca plugin, before Orca submits it or starts the agent | **Application** collector policy |
+| Developer or bot prompt typed into an agent | The agent's plugin | The agent's collector policy |
+| Coordinator-to-worker prompt | The Orca plugin before Orca submits it, and the agent's plugin when the worker receives it | **Application** collector policy; agent collector policy |
+| MCP tool call through TrustGate | TrustGate (Employee portal or MCP application), after the Orca plugin's `agent.tool.before` | TrustGate TrustGuard policy, Access level or application binding, per-tool rate limits; **Application** collector policy |
+| Other tool call (shell, files, web fetch, MCP not behind TrustGate) | The Orca plugin (blocks for Claude Code, monitors other agents), the agent's plugin | **Application** collector policy; agent collector policy |
+| Tool result | TrustGate for MCP tools reached through it; the agent's plugin for the rest (the Orca plugin only monitors) | TrustGate TrustGuard policy; agent collector policy |
+| Model request and response | TrustGate LLM application | TrustGate guardrail policy |
+
+To target one integration path, create a [gate](/trustguard/concepts/policies#gates) on **Source
+application**. Each path stamps its own value, for example `claude-code-plugin` or `orca-plugin`.
+
+### Limits
+
+- Orca does not expose a hook for text a person types, or for agents that run in Orca's structured Chat UI, so
+  those rely on TrustGate and the agent plugins. Orca bots were not tested. [VERIFY for bots]
+- Orca's plugin hooks fail open when a plugin throws or exceeds 2 seconds, unless the plugin declares
+  `onError: "deny"` for that hook. The TrustGuard plugin for Orca declares it for `agent.launch.before`,
+  `agent.prompt.before`, and `agent.tool.before`.
+- Orca bots started from Slack, GitHub, or Linear read content from other people. Orca marks some of it as
+  information, but a model can still be steered by it. Keep the agent plugin's policy in Enforce for bot
+  agents, and use Orca's **Ask for approval** permission mode.
+- Orca ships agents with permission-bypass flags by default. TrustGuard Block on a tool call still applies,
+  but the agent will not ask the person first. Set **Settings → Agents → Agent Permissions** to **Manual**
+  where you need approvals.
+- Orca's own product telemetry is separate from NeuralTrust. It excludes prompts, responses, and file
+  contents (see [Orca privacy](https://orca.dev/docs/telemetry)).
+
+### Troubleshooting
+
+| Symptom | Cause |
+| --- | --- |
+| Hooks fire in a plain terminal but not in Orca | The agent runs with a different home (`CODEX_HOME`, Claude config folder) than the one the plugin was installed in. Use the system-level managed files. |
+| Nothing reaches **Activity** for an agent over SSH or WSL | The plugin, binary, and collector file must be on the host that runs the agent. |
+| TrustGate tools missing in a running agent | Orca applies MCP changes to new sessions. Restart the agent, or accept Orca's prompt to restart idle terminals. |
+| `401` or repeated login on MCP | Wrong plane URL, revoked `ag_…` key or personal key, or `X-AG-Gateway-Slug` missing on a Hybrid plane. An application key cannot open the Employee portal. |
+| A tool call fails with `Request blocked by security policy: …` | The gateway's TrustGuard policy blocked the tool's arguments or result. Expected for an injection; for a false positive, check the event in TrustGate **Activity** and adjust the policy. |
+| Claude Code ignores the plugin after setting `ANTHROPIC_BASE_URL` | Claude Code skips server-managed settings when that variable is set. Deploy the file path. |
+| Saving the collector key fails on Linux | Orca has no OS key store (`secrets.protection` is `unavailable`). Start Orca with a running keyring (GNOME Keyring or KWallet). |
+| Every call returns `allow` and **Activity** shows no findings | The collector's policy has no enabled detector, or is in Observe. Add detectors on **Policies** and switch to Enforce. |
+| Ordinary coding prompts are blocked with `nt_topic` | Custom Moderation blocks the `code_generation` topic. For coding agents, remove that topic or don't attach Custom Moderation to this collector. |
+| Every prompt in one terminal is blocked after an attack | Only with **TrustGuard session per** `terminal`: Multi-turn Guard then scores the whole terminal. Use the default `event`, or start a new terminal. |
+| `rm -rf` or exfiltration commands are allowed | No detector matched the command. Add a gate or rule on `tool.command` in the collector's policy. |
+| Prompts are refused with `could not evaluate this action (HTTP 429)` | The collector's rate limit was hit and the fail mode is closed (default). Raise the limit, or set the fail mode to `open`. |
+| `orca plugin logs` is empty and `orca terminal send` says `terminal_unsupported_for_agent_session` | The agent is a **chat** session, which Orca never hooks. Open it as a terminal (**Settings → Agents → Open agents as → Terminal**, or `--surface terminal`) and start a new agent. |
+| `orca worktree create --agent` fails with `agent_session_operation_unknown` | Orca could not confirm a chat launch (the opening message or its tab). The worktree may exist. Check `orca worktree list`, then retry with `--surface terminal`. |
+| Orca plugin never blocks | The collector key is missing (the log says `no collector key saved`), or the prompt was typed by a person. Check `orca plugin logs neuraltrust.trustguard`. |
+| Prompts are refused with `timeout` | TrustGuard did not answer within the plugin's timeout (default 1.7 s, below Orca's 2 s hook deadline) and the fail mode is closed. Usually a transient spike. Set the fail mode to `open` if availability matters more. |
+| `orca terminal send` reports `provider: unsupported` or cannot report delivery | No live agent in that terminal; the text went to a shell, which prints `zsh: command not found: …`. Run `orca terminal list` and use the handle whose title is the agent (for example `✳ Claude Code`). |
+| The test prompt lands in the terminal you typed the command in | `orca agent launch --agent claude --worktree path:<repo> --surface terminal` can start the agent in the current terminal. Send test prompts from a different terminal. |
+| No `agent.*` lines at all in `orca plugin logs` | Orca is older than 1.4.248 (no plugin hooks), the agent is a chat, or the prompt was typed by a person. |
+| `agent.tool.after … -> block` but the agent still used the content | `agent.tool.after` is observe-only in Orca. Block tool results with the agent's own plugin (for example the Claude Code plugin's `PostToolUse` hook). |
+
+## Related
+
+- [Claude Code](/integrations/claude-code), [Codex](/integrations/codex), [Gemini CLI](/integrations/gemini-cli): agent plugins and TrustGate setup
+- [Evaluate API](/trustguard/api/evaluate): the request the plugins send
+- [Employee portal](/trustgate/mcp/store) and [TrustGuard policy](/trustgate/policies/trustguard-guardrail): MCP tools per person, checked at the gateway
+- [MCP overview](/trustgate/mcp/overview) and [Connect your application](/trustgate/llm/connect): TrustGate applications
+- [Orca docs](https://orca.dev/docs): MCP servers, agents, and plugins
