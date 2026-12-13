@@ -1,0 +1,253 @@
+---
+title: Support telemetry
+description: The health metrics a NeuralTrust install can send to NeuralTrust support — the exact list, what is never sent, the hosts and ports to open, and how to turn it on or off. Off by default in every deployment model.
+---
+
+<p className="nt-lead">
+  Support telemetry lets NeuralTrust support see whether your TrustGate and
+  TrustGuard are up, how many requests they serve, how many fail, and how long
+  they take. It is a fixed list of numeric health metrics. It never carries
+  prompts, responses, tool payloads, traces, logs, or anything that identifies
+  your users. It is off by default, and only you can turn it on.
+</p>
+
+<Note>
+**Self-hosted and Central:** support telemetry arrives in an upcoming release.
+This page describes it ahead of time so you can review exactly what it sends and
+open the network path before you turn it on.
+
+**Hybrid:** the same health data is available today as
+[operational telemetry](/neuraltrust/deployment/configuration#operational-telemetry).
+The upcoming release narrows it to the metric list on this page and stops
+sending traces.
+</Note>
+
+## At a glance
+
+| | Hybrid | Self-hosted | Central |
+| --- | --- | --- | --- |
+| **Default** | Off | Off | Off |
+| **Sent by** | The DataAgent egress collector already in your data plane | `watchdog`, a single pod in your cluster | `watchdog`, a single pod in the central cluster |
+| **New outbound hosts** | None | `databridge.*` and `telemetry.*` for your region, on TCP 443 | The same two hosts, from the central cluster only |
+| **New inbound rules** | None | None | None |
+| **Credential** | The DataAgent enrollment you already have | An enrollment token NeuralTrust issues for your organization | The same, one for the central cluster |
+
+Every connection is opened from your side. Nothing at NeuralTrust connects into
+your environment.
+
+## What is sent
+
+Only these metrics, from TrustGate and TrustGuard, plus one liveness signal from
+the sender itself:
+
+| Metric | From | Type | What it measures |
+| --- | --- | --- | --- |
+| `http.server.request.duration` | TrustGate, TrustGuard | Histogram, seconds | How long requests take |
+| `agentgateway.request.outcome_total` | TrustGate | Counter | Requests by outcome: allowed, denied, client error, server error |
+| `trustguard.evaluate.requests` | TrustGuard | Counter | Evaluations by verdict and status |
+| `trustguard.evaluate.duration` | TrustGuard | Histogram, seconds | How long evaluations take |
+| `nt.service.uptime` | TrustGate, TrustGuard | Gauge, seconds | Time since the process started. Its presence says the service is running; a drop says it restarted |
+| `watchdog.up` | The sender | Gauge | The sender is running and reporting |
+
+Each metric carries only these labels, and every label takes its value from a
+short, fixed list defined in NeuralTrust's code:
+
+| Label | Values |
+| --- | --- |
+| `http.request.method` | `GET`, `POST` and the other standard methods, or `other` |
+| `http.route` | The product's own endpoint template, such as `proxy.forward` or `/v1/evaluate`. A path that matches no known endpoint is reported as `other`, never as the raw path |
+| `http.response.status_class` | `2xx`, `3xx`, `4xx`, `5xx` |
+| `http.response.status_code` | The numeric HTTP status, such as `200` or `503` |
+| `plane` | Which listener served the request: `proxy`, `mcp`, `agent`, `admin`, `data`, `control` |
+| `route` | TrustGate's endpoint group, such as `proxy.forward` or `mcp.rpc`. Not the names of routes you configure |
+| `outcome` | `allowed`, `denied_auth`, `denied_forbidden`, `denied_throttled`, `denied_policy`, `client_error`, `server_error`, `probe` |
+| `operation` | `evaluate`, `evaluate_claude` |
+| `effectiveOutcome` | TrustGuard's verdict: `allow`, `report`, `skip`, `transform`, `ask`, `block`, or `error` |
+| `status` | `2xx`, `3xx`, `4xx`, `5xx` |
+| `engine` | TrustGuard's evaluation engine generation, such as `v2` |
+
+And each batch says where it came from:
+
+| Resource attribute | Value |
+| --- | --- |
+| `service.name` | The component, such as `agentgateway` or `trustguard` |
+| `service.version` | The component's release |
+| `service.instance.id` | A one-way SHA-256 hash of the pod name, so restarts and replicas can be told apart without revealing the name |
+| `nt.deployment_mode` | `hybrid`, `external` or `saas` |
+| `nt.support_sender` | Which sender forwarded it |
+
+NeuralTrust adds your organization ID on arrival, from the credential the data
+was sent with. Your install does not send it.
+
+These are **aggregates**: one number per label combination per time window,
+not one record per request. A metric that is not in the table above, or a label
+that is not in the label list, is not sent.
+
+## What is never sent
+
+- Prompts, responses, tool calls, tool results, and attachments.
+- Request and response headers, URLs, paths, and query strings.
+- IP addresses, user names, email addresses, API keys, tokens, or any other
+  identity of your users or applications.
+- Traces and logs of any kind.
+- Detector findings, policy contents, and configuration.
+- Cluster, namespace, node, and pod names.
+- In Central, the IDs your own control plane gives its remote data planes.
+
+### How the list is enforced
+
+From the upcoming release, the list is enforced in three independent places,
+so a mistake in one does not leak:
+
+1. **The sender reads only what is on the list.** `watchdog` selects the listed
+   metric names and label keys and nothing else, so other data is never read,
+   let alone sent. In Hybrid, the egress collector applies the same filter.
+2. **The sender has no access to payloads.** Prompts and responses live in your
+   PostgreSQL; the sender reads metrics only.
+3. **NeuralTrust's ingest endpoint drops anything off the list** before it is
+   stored, so an unexpected metric, label, trace, or log from an install is
+   discarded on arrival.
+
+## How it travels
+
+<Tabs>
+<Tab title="Self-hosted and Central">
+
+TrustGate and TrustGuard already write these metrics to the ClickHouse in your
+cluster, where your own dashboards read them. `watchdog`, one small pod in the
+same cluster, reads the listed metrics from there and forwards them:
+
+1. About once an hour, `watchdog` presents its enrollment token to
+   `databridge.<region>` and receives a short-lived access token, valid for one
+   hour. That is the only use it makes of DataBridge: it opens no query stream,
+   and NeuralTrust cannot use the connection to read anything from your cluster.
+2. About once a minute, it sends the new metric points to `telemetry.<region>`
+   over OTLP/HTTPS, with that access token.
+
+The enrollment token stays in a Kubernetes Secret in your cluster. It only
+lets the holder send telemetry for your organization, and NeuralTrust can
+revoke it on request.
+
+**In Central**, one `watchdog` on the central cluster covers every remote data
+plane, because their metrics already arrive in the central ClickHouse. Remote
+clusters need no new rule, no new Secret, and no NeuralTrust credential.
+
+</Tab>
+<Tab title="Hybrid">
+
+The DataAgent egress collector that already carries product metadata to
+NeuralTrust carries these metrics too, with the same short-lived access token
+and to the same host. Nothing new is deployed and there is no new rule — see
+[Hybrid → Network](/neuraltrust/deployment/hybrid#network).
+
+</Tab>
+</Tabs>
+
+The data is stored in the NeuralTrust region you send it to, EU or US, and kept
+for **30 days**.
+
+## Network
+
+Allow **TCP 443** outbound from the cluster that runs `watchdog` to both hosts
+of the region you choose. Prefer hostname rules; the IPs are for static ACLs.
+
+<Tabs>
+<Tab title="EU">
+
+| Hostname | IP | Purpose |
+| --- | --- | --- |
+| `databridge.neuraltrust.ai` | `34.62.63.231` | Exchanges the enrollment token for a one-hour access token. gRPC over TLS 1.3 |
+| `telemetry.neuraltrust.ai` | resolve via DNS | Receives the metrics. OTLP over HTTPS |
+
+</Tab>
+<Tab title="US">
+
+| Hostname | IP | Purpose |
+| --- | --- | --- |
+| `databridge.us.neuraltrust.ai` | resolve via DNS | Exchanges the enrollment token for a one-hour access token. gRPC over TLS 1.3 |
+| `telemetry.us.neuraltrust.ai` | resolve via DNS | Receives the metrics. OTLP over HTTPS |
+
+The US hosts are published by DNS only. Ask NeuralTrust support for static IPs
+if your firewall cannot resolve names.
+
+</Tab>
+</Tabs>
+
+| Deployment | Which cluster needs the rule |
+| --- | --- |
+| **Self-hosted** | The cluster you installed |
+| **Central** | The central cluster only. Remote data planes need nothing new |
+| **Hybrid** | None. The hosts are already in [Hybrid → Network](/neuraltrust/deployment/hybrid#network) |
+
+Through a corporate proxy, set `global.proxy`; a proxy that re-signs TLS also
+needs `global.customCaCert`. Both are described in
+[Corporate egress proxy](/neuraltrust/deployment/configuration#corporate-egress-proxy).
+
+Support telemetry is not available to air-gapped installs. Leave it off; the
+install works the same without it.
+
+## Turn it on or off
+
+<Tabs>
+<Tab title="Self-hosted and Central">
+
+1. Ask NeuralTrust support for a support telemetry enrollment token, and say
+   which region, EU or US, the data should go to.
+2. Store it in a Secret in the release namespace:
+
+   ```bash
+   kubectl create secret generic neuraltrust-support-telemetry -n neuraltrust \
+     --from-literal=ENROLMENT_TOKEN='<support-telemetry-enrolment-jwt>'
+   ```
+
+3. Turn it on in your values file:
+
+   ```yaml
+   global:
+     observability:
+       supportTelemetry:
+         enabled: true
+         region: eu                  # or us
+         enrolment:
+           existingSecret: neuraltrust-support-telemetry
+   ```
+
+   With `ntctl`, answer yes to the support telemetry question in `ntctl install`,
+   or pass `--support-telemetry=true` to `ntctl install` or `ntctl upgrade`.
+
+To turn it off, set `enabled: false` or pass `--support-telemetry=false`, and
+upgrade. Sending stops within a minute or two; nothing else in the install
+changes. An `ntctl upgrade` without the flag keeps your current choice.
+
+</Tab>
+<Tab title="Hybrid">
+
+Set `global.observability.operationalTelemetry: true`, or pass
+`--operational-telemetry=true` to `ntctl`. The steps, and what happens when you
+switch it, are in
+[Operational telemetry](/neuraltrust/deployment/configuration#operational-telemetry).
+
+</Tab>
+</Tabs>
+
+## Why turn it on
+
+With support telemetry on, NeuralTrust support sees an outage, an error spike,
+or slow evaluations in your install as it happens, and can start diagnosing
+before you open a case — usually without asking you for logs or a support
+bundle. Without it, support knows only what you tell them.
+
+If you prefer to keep it off day to day, turn it on when you open a case and off
+again when the case is closed. Each switch is one upgrade.
+
+## Everything else that reaches NeuralTrust
+
+Support telemetry is the only telemetry a Self-hosted or Central install sends
+to NeuralTrust. The other connections, per deployment model:
+
+| Connection | Hybrid | Self-hosted and Central |
+| --- | --- | --- |
+| Text for ML detectors to score, to the stateless [inference plane](/neuraltrust/deployment/inference-plane) | Yes, unless the Firewall runs in your cluster | Yes, unless the Firewall runs in your cluster |
+| Configuration, pulled by config sync | Yes | No |
+| Product metadata: request metadata, timings, detector verdicts, and counts | Always — see [Hybrid](/neuraltrust/deployment/hybrid) | No |
+| Support telemetry | Opt-in | Opt-in |
