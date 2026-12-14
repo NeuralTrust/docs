@@ -160,6 +160,8 @@ These are part of each stored event, for Activity, investigation, and analytics,
 | `mcp` JSON: `decision` | `failed_open` when a guard or plugin stage errored on the call and the gateway let it through. Matched through `policy.failed_open`. |
 | `policy_chain` (JSON array) | One entry per policy step: `name`, `stage`, `decision`, `flagged`, `latency_ms`, `extras`. Matched through `policy.failed_open`. |
 | `a2a` (JSON) | A2A call metadata on `kind = a2a` requests: method, agent, task and its state, upstream status, outcome. |
+| `attempts` (JSON array) | One entry per call the gateway made to a provider for the request, in order. See [Attempts](#attempts-trustgate). Empty when no provider was called. |
+| `attempts_count` | Number of entries in `attempts`. |
 
 ### TrustGuard
 
@@ -174,6 +176,47 @@ These are part of each stored event, for Activity, investigation, and analytics,
 | `gates` (JSON) | Gate decisions |
 | `attributes` (JSON) | Free-form attributes such as `model.name` and `model.provider` |
 | `request_headers` / `response_headers` (JSON) | Sanitized header maps |
+
+### Attempts (TrustGate)
+
+Each entry of `attempts` describes one call to a provider: the first try,
+retries, the next pool member, and the application's fallback chain.
+
+| Key | Type | Notes |
+|---|---|---|
+| `attempt` | number | Position in the request, from 1. |
+| `registry_id` | string | The registry called. |
+| `provider` | string | Its provider. |
+| `route_model` | string | The model the pool member is pinned to, when it is. |
+| `pinned` | boolean | The client named `@provider/model`. |
+| `fallback` | boolean | The call came from the application's fallback chain. |
+| `route` | string | Where the candidate came from. |
+| `outcome` | string | `success`, `retryable` (failed, and the gateway moved on), `terminal` (failed, and the error went to the client) or `unknown`. |
+| `status_code` | number | The provider's HTTP status. |
+| `latency_ms` | number | How long the call took, in milliseconds. |
+
+On an application using [Lowest latency](/trustgate/llm/routing#lowest-latency),
+entries also carry:
+
+| Key | Type | Notes |
+|---|---|---|
+| `selection` | string | Why this member was called: `fastest`, `exploration`, `warmup`, `retry`, `half_open` or `last_resort`. Absent on fallback calls, and when the client named a model outside any equivalent-models group. See [the reasons](/trustgate/llm/routing#which-destination-answered). |
+| `estimate` | number | The member's average when it was picked, rounded to 0.1. Absent when it had none, and on `warmup`, `retry` and `last_resort`. |
+| `estimate_metric` | string | The unit of `estimate`: `e2e` and `ttfb` in milliseconds, `tpot` in milliseconds per output token. Present exactly when `estimate` is. |
+| `served` | boolean | `true` on the call whose answer reached the client, which may be an earlier one that the gateway relayed. At most one entry has it; none does when the gateway answered by itself. |
+| `sent_model` | string | The model sent to the provider. Absent when the call got no response. |
+
+New keys and new `selection` values may be added, so read both tolerantly. None
+of these keys are rule fields. A request that retried once on one member, then
+was served by another:
+
+```json
+[
+  {"attempt": 1, "registry_id": "<registry-id-a>", "provider": "<provider-a>", "route_model": "<model-a>", "pinned": false, "fallback": false, "route": "consumer", "outcome": "retryable", "status_code": 503, "latency_ms": 412, "selection": "fastest", "estimate": 380.4, "estimate_metric": "e2e", "sent_model": "<model-a>"},
+  {"attempt": 2, "registry_id": "<registry-id-a>", "provider": "<provider-a>", "route_model": "<model-a>", "pinned": false, "fallback": false, "route": "consumer", "outcome": "retryable", "status_code": 503, "latency_ms": 398, "selection": "retry", "sent_model": "<model-a>"},
+  {"attempt": 3, "registry_id": "<registry-id-b>", "provider": "<provider-b>", "route_model": "<model-b>", "pinned": false, "fallback": false, "route": "consumer", "outcome": "success", "status_code": 200, "latency_ms": 655, "selection": "exploration", "estimate": 702.1, "estimate_metric": "e2e", "served": true, "sent_model": "<model-b>"}
+]
+```
 
 ---
 

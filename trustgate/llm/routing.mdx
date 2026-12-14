@@ -1,6 +1,6 @@
 ---
 title: "Routing"
-description: "How an application picks a registry and a model for each request: one target, a tier chosen by how hard the prompt is, an ordered fallback chain, or a load-balanced pool — and what the client has to send for each."
+description: "How an application picks a registry and a model for each request: one target, a tier chosen by how hard the prompt is, an ordered fallback chain, or a load-balanced pool, including the fastest member by measured latency — and what the client has to send for each."
 ---
 
 Routing is decided per **application**. It answers one question for every request:
@@ -14,7 +14,7 @@ There are four answers, and the console offers them as one **Strategy** choice.
 | **Simple routing** | The registry the model name points at. | One provider, or the client always names the model. |
 | **Smart routing** | A model from an ordered ladder, retained while the conversation is warm. | Balance cost and capability across conversations, with an optional upgrade for harder turns. |
 | **Fallback** | The first registry in an ordered chain that succeeds. | You want resilience across providers, or a cheaper degrade path under load. |
-| **Load balancing** | A member of a pool, by algorithm. | Traffic should spread — evenly, by weight, or by load. |
+| **Load balancing** | A member of a pool, by algorithm. | Traffic should spread — evenly, by weight, by load, or to whichever is fastest. |
 
 Start with one registry. Fallback and load balancing are things you add once the
 application works, not things you design up front.
@@ -91,8 +91,8 @@ preserving the original cache and its savings.
 
 ### Configure in the console
 
-1. Open **Applications**, select an application, and open **Routing**.
-2. Under **Strategy** → **Load balancing**, choose **Smart routing**.
+1. Open **Applications**, select an application, and open **General**.
+2. Under **How models are picked** → **Load balancing**, choose **Smart routing**.
 3. Choose **Two models** or **Three models**.
 4. Select a **Provider** and **Model** for each slot, in the order shown above.
 5. Choose whether to enable **Prioritize quality over savings**, then save.
@@ -162,13 +162,295 @@ picks a member per request:
 | **Weighted** | Each member carries a weight from 1 to 100; a member at 70 gets roughly 70% of what one at 30 gets. |
 | **Least connections** | The member with the fewest requests in flight. |
 | **Random** | Uniformly at random. |
+| **Lowest latency** | The member the provider is answering fastest right now, measured on live traffic. See [Lowest latency](#lowest-latency). |
 
-Registries with a health check are skipped while unhealthy and rejoin when they
-recover. Pair load balancing with fallback if a failed pick should retry another
-path instead of surfacing the error.
+A registry with passive health checks is skipped once it reaches its failure
+threshold. When its health-check interval has passed, one test call is let
+through before it takes traffic again. Pair
+load balancing with fallback if a failed pick should retry another path instead
+of surfacing the error.
 
 Load balancing is for **models only**. Tool traffic routes to a single server, so
 an application serving MCP never sees these options.
+
+## Lowest latency
+
+**Lowest latency** sends each request to the pool member the provider is
+answering fastest right now. The gateway times every call it makes and keeps a
+running average per member, so there is no test traffic and nothing to declare
+about which provider is faster.
+
+Reach for it when several members can serve the same request: the same model in
+several regions or accounts, or models you would accept interchangeably from
+different providers. Only the call to the provider is timed. Time spent in the
+gateway and in policies is the same whichever member is picked, so it does not
+count.
+
+### How it picks
+
+For each request, among the members that are not
+[taken out](#when-a-destination-fails):
+
+1. The fastest member's average sets the bar. Every member within **Tolerance**
+   of it is in the band. At the default 20%, a member averaging 1.1 s shares the
+   traffic with one averaging 1.0 s, and one averaging 1.3 s does not.
+2. Members in the band share the traffic in proportion to their speed: a member
+   twice as fast gets twice the requests.
+3. **Exploration**, 2% of requests by default, goes instead to a member outside
+   the band or one without a recent measurement, so a member that got faster is
+   noticed.
+
+A member with no measurements yet is scored at the average of the others, never
+at zero, so a new member does not take all the traffic. When no member has
+measurements, they take turns until they do.
+
+A slow member is not taken out. It gets less traffic and is measured again
+through exploration. Taking out a member that fails is the
+[circuit breaker's](#when-a-destination-fails) job.
+
+### What counts as fast
+
+| Compare by | `metric` | Measures | Unit | Gives no measurement when |
+|---|---|---|---|---|
+| **End-to-end** (default) | `e2e` | From sending the request to the last byte of the answer. A stream counts until the provider ends it. | ms | — |
+| **Time to first byte** | `ttfb` | Until the first streamed byte arrives. | ms | The request is not streamed. |
+| **Time per output token** | `tpot` | End-to-end divided by the output tokens. | ms per token | The provider reports no output token count. |
+
+End-to-end is the default because it works for streamed and non-streamed
+requests alike. Its weakness is answer length: a longer answer takes longer on a
+fast member too. Between regions of one model this evens out over many requests.
+Between different models, the one that writes shorter answers looks faster, so
+compare by **Time per output token** there. Choose **Time to first byte** only
+when clients stream; non-streamed requests give it nothing to measure.
+
+Only successful calls are measured. A call that times out is recorded as twice
+the member's average, or as the slowest average in the pool when the member has
+none, so a member that hangs drops out of the band.
+
+### Settings
+
+The defaults suit most pools. In the console the four numbers sit under
+**Advanced**.
+
+| Console | `lb_config.latency` field | Default | Range | What it does |
+|---|---|---|---|---|
+| **Show the route in a response header** | `expose_route_header` | `true` | — | Sends the [route headers](#which-destination-answered). Off removes all three. |
+| **Compare by** | `metric` | `e2e` | `e2e`, `ttfb`, `tpot` | What counts as fast. |
+| **Averaging window (seconds)** | `window_seconds` | `300` | 10–3600, whole seconds | How quickly old measurements fade: a measurement counts half as much after this long. |
+| **Tolerance (%)** | `tolerance_pct` | `20` | 0–1000 | Members up to this much slower than the fastest still share the traffic. `0` sends everything to the fastest. |
+| **Exploration (%)** | `exploration_pct` | `2` | 0–50 | Share of requests sent to other members so they are measured again. `0` never re-measures a member once it falls out of the band. |
+
+Through the API, fields you leave out take their defaults, and so does a missing
+`latency` block. An update that leaves the block out keeps the stored settings.
+A value out of range is refused, and so is a `latency` block on any other
+algorithm.
+
+### Where measurements live
+
+Each gateway replica keeps its own averages in memory, learned from the traffic
+it handled. Replicas do not share them, a new replica starts with none, and a
+configuration change does not reset them.
+
+The **Averaging window** is the half-life of the average. A member with no
+measurement for one window counts as stale and is explored again; after two
+windows without one, its average is forgotten.
+
+Applications that use the same registry and model, compared by the same metric
+over the same window, share one average on a replica. A different window keeps
+its own, so one application's settings never move another's.
+
+### Equivalent models
+
+A pool member is picked by lowest latency when the client sends
+`"model": "auto"`. A client that names a model gets the usual resolution
+instead: the first registry in order that serves it (see
+[What the client sends](#what-the-client-sends)). Many clients name the model,
+and a [native Bedrock](/trustgate/endpoints/bedrock-runtime) client always does,
+so on their own those requests never reach the strategy.
+
+An **equivalent models** group closes that gap. Members in one group are
+declared to be the same model, on another registry, region or account. When a
+request names the model of any member of a group, it is balanced across that
+group's members only, by the rules above, and each member is sent its own model:
+a Bedrock member gets its own identifier in the URL, any other member gets its
+model in the body. Retries do the same.
+
+Equivalence is always configured, never guessed from model names. Nothing
+changes for a model that is in no group, for a request naming
+`@provider/model`, or for any other strategy.
+
+To set one up in the console:
+
+1. Open **Applications**, select the application, and open **General**.
+2. Under **How models are picked**, choose **Lowest latency**.
+3. Under **Equivalent models**, choose **Add group** and give it a **Group name**.
+4. Add each **Provider** and **Model** that is the same model, then save.
+
+Through the API, a group is the `group` label on pool members. This pool
+balances two regions of one Bedrock application inference profile:
+
+```json
+"lb_config": {
+  "enabled": true,
+  "algorithm": "lowest-latency",
+  "members": [
+    {
+      "registry_id": "<bedrock-us-east-1-registry-id>",
+      "model": "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123example",
+      "group": "claude-sonnet"
+    },
+    {
+      "registry_id": "<bedrock-eu-west-1-registry-id>",
+      "model": "arn:aws:bedrock:eu-west-1:123456789012:application-inference-profile/def456example",
+      "group": "claude-sonnet"
+    }
+  ],
+  "latency": { "metric": "e2e", "tolerance_pct": 20 }
+}
+```
+
+A client calling either ARN is balanced between the two regions, and each
+region receives its own ARN.
+
+The rules a group must follow:
+
+- Groups exist only with **Lowest latency**.
+- Every member of a group is pinned to one model.
+- A model belongs to at most one group, and every member pinned to a grouped
+  model must be in that group.
+- A group name is up to 64 letters, digits, `.`, `-` or `_`, starts with a letter
+  or digit, and is case-sensitive.
+- On a Bedrock registry, the model must be a valid Bedrock model identifier, and
+  an ARN must be in the registry's own region.
+
+Model restrictions, budgets and other checks that run before the call judge the
+model the client sent. Allow each member's model on its registry as well: a
+member that is not allowed to serve its model is skipped and the next one is
+tried. Cost is charged at the price of the model that answered, or at the
+client's model when that one has no price.
+
+### When a destination fails
+
+A member can be taken out in two ways, and a request still gets an answer unless
+the last call it makes fails.
+
+**The circuit breaker** is always on for Lowest latency, with fixed values:
+
+| | |
+|---|---|
+| Taken out after | 3 failures with no success in between |
+| Out for | 30 seconds, or a `429`'s `Retry-After` up to 5 minutes |
+| Coming back | One test request. A success puts the member back; a failure takes it out for another 30 seconds. |
+| Scope | Each gateway replica, per registry and model, shared by every application that uses them |
+
+| Counts as a failure | Does not count |
+|---|---|
+| `5xx`, `408` and `429` | Any other `4xx`, including `401` and `403` |
+| A connection or TLS handshake that times out, or a stream that sends no headers in time | A non-streamed call that times out after reaching the provider, which may still be generating, and a timeout after the answer started arriving |
+| A connection that cannot be opened, is reset or closes early | The client cancelling or stopping reading |
+| A stream the provider ends before its final event | A rate limit on a member with no pinned model, since it may apply to one model only |
+| An error inside a `200` answer or stream that reports an outage or a rate limit | |
+| The gateway cannot obtain the registry's credential | |
+
+A call that was sent before the member came back does not count against it
+afterwards.
+
+A `429` that carries `Retry-After`, in seconds or as a date, takes the member out
+at once for that long, up to 5 minutes. On a pass-through registry the rate
+limit belongs to the caller's own key, so it never takes the member out.
+
+**Health checks** work as for every algorithm. A registry with passive health
+checks is marked down, for every application and replica, once its failures
+within one health-check interval reach the threshold, even with successes in
+between. When the interval has passed, a single test call across all gateway
+replicas is let through while other requests go to other members. A success
+puts the registry back; a failure keeps it down for another interval.
+
+**When no member is left**, the request goes to the application's
+[fallback chain](#fallback), if it has one. If nothing is left there either, the
+gateway tries the member taken out longest ago, the likeliest to have recovered,
+rather than refusing the request.
+
+### Which destination answered
+
+Every response says where it went and, on Lowest latency, why:
+
+```http
+HTTP/1.1 200 OK
+X-Selected-Provider: bedrock
+X-Selected-Model: arn:aws:bedrock:eu-west-1:123456789012:application-inference-profile/def456example
+X-Selected-Reason: fastest
+```
+
+`X-Selected-Reason` is the reason the member that produced the answer was
+picked:
+
+| Reason | Shown as | Meaning |
+|---|---|---|
+| `fastest` | **Fastest** | Within the tolerance of the fastest member, weighted by speed. |
+| `exploration` | **Exploration** | A slower, unmeasured or stale member, sent so it is measured again. |
+| `warmup` | **Warm-up** | No member had measurements yet, so members take turns. |
+| `retry` | **Retry** | Another call to the same member after a failure, when [same-registry retries](#retries) are on. |
+| `half_open` | **Recovery probe** | The single test request to a member the circuit breaker took out. A request that picked the member after another one's test call brought it back reads `exploration`. |
+| `last_resort` | **Last resort** | Every member was out and no fallback was left. |
+| `fallback` | **Fallback** | The answer came from the application's fallback chain. |
+
+More reasons may be added, so treat an unknown value as information, not an
+error. There is no reason when the request named a model outside any group, and
+none when the gateway answered by itself, for example a policy refusal.
+
+Anyone holding the application's key can read these headers, and `retry` or
+`last_resort` tell them that members are failing. Turn off **Show the route in a
+response header** to stop sending all three `X-Selected-*` headers on that
+application, error answers included.
+
+Every call is also on the request's trace. Open **Activity**, open the request,
+and go to its **Policies** tab: **Attempts** lists each call in order, with the
+destination, a **Served** badge on the one whose answer reached the client, the
+status, latency and model sent, why it was picked, the average it was picked on
+and the outcome. The fields are listed in the
+[event schema](/platform/event-schema#attempts-trustgate).
+
+Across requests, **Analytics** → **Routing** covers applications on Lowest
+latency, with the toolbar's gateway, application and time range:
+
+- **Traffic share by destination**: the share of served requests each
+  destination answered, whatever the status of its answer.
+- **Median latency by destination**: from successful answers only. A gap means
+  the destination served none in that interval.
+- **Destinations**: served requests, share, and p50 and p90 latency per
+  destination, and whether it was reached by the balancer, directly or through
+  fallback.
+- **Why routes were picked**: every attempt, counted by reason.
+
+A request whose every attempt failed, or that a policy blocked, counts as
+**Not served** and stays out of the share.
+
+### Before you turn it on
+
+- **Prompt cache.** Turns of one conversation can land on different
+  destinations, so the provider's [prompt cache](/trustgate/concepts/prompt-caching)
+  is not reused. There is no conversation affinity; when caching matters more
+  than speed, use [smart routing](#smart-routing).
+- **Cost.** Price plays no part in the choice, and the fastest destination may be
+  the more expensive one.
+- **Answer length.** Compared end-to-end, different models are judged partly on
+  how much they write. See [What counts as fast](#what-counts-as-fast).
+- **Bedrock inference profiles.** AWS already spreads a cross-region inference
+  profile across its regions. Put different profiles or regions in the pool, or
+  there is nothing to choose between.
+- **Low traffic.** Each replica learns from its own traffic, so at low volume
+  its averages are noisy, and exploration traffic can show in p99 latency.
+- **Quality.** Latency says nothing about answers. Pool or group only models you
+  would accept interchangeably.
+
+<Note>
+**Hybrid gateways need data planes on MIN_VERSION_TBD or later.** Saving an
+application on Lowest latency is refused while a live data plane of the gateway
+runs an older version. Upgrade every control-plane replica before editing these
+applications too: an older one drops the equivalent-model groups and latency
+settings when it saves an application.
+</Note>
 
 ## What the client sends
 
@@ -177,7 +459,7 @@ has to match the strategy:
 
 | Client sends | Meaning |
 |---|---|
-| `"auto"` | *You pick.* Required for load balancing, including smart routing. On an application without load balancing, `auto` is not an error: it resolves like an omitted model, to the application's default model, when one is set. |
+| `"auto"` | *You pick.* Required for load balancing, including smart routing, except a model in a Lowest latency [equivalent models](#equivalent-models) group. On an application without load balancing, `auto` is not an error: it resolves like an omitted model, to the application's default model, when one is set. |
 | `gpt-4o-mini` | A short name. Resolved to the first registry in order that serves it. |
 | `@openai/gpt-4o` | Provider-qualified. Prefers registries of that provider. |
 | nothing | The application's default model, when one is set. |
