@@ -45,8 +45,45 @@ when it is not OK, a fix:
 | `NT-PF-010` | **Hybrid ·** The control plane's names resolve, and not only to a VPN client's address on your machine |
 | `NT-PF-011` | Warns when `global.superadmin.password` is in the values, where Helm keeps it in the release history |
 
-The checks cannot see your network from inside the cluster or your intent, so
-work through the list below as well.
+### Preflight hook for Helm, Flux and Argo CD
+
+When you install with plain Helm, Flux or Argo CD instead of `ntctl`, the chart
+can run a preflight check itself. It is off by default; turn it on in your
+values:
+
+```yaml
+global:
+  preflight:
+    enabled: true
+```
+
+A pre-install and pre-upgrade hook Job then checks, from inside the cluster,
+that the pods can reach what the release dials outside the cluster (config
+sync, DataBridge and telemetry), through `global.proxy` and
+`global.controlPlane.caSecretName`. It also checks that they can reach and log
+in to the PostgreSQL, Redis and ClickHouse the release uses but does not run. A
+failure stops the install or upgrade before anything changes. To see which step
+failed:
+
+```bash
+kubectl logs job/neuraltrust-platform-preflight -n neuraltrust
+```
+
+The Job reads the connection settings from the chart's own templates and mounts
+the Secret keys the workloads read, as optional keys; it never takes a
+credential in the values. A password kept in a Secret the release itself
+creates is therefore checked from the next upgrade on.
+
+| Value | Default | What it sets |
+| --- | --- | --- |
+| `global.preflight.enabled` | `false` | Runs the hook Job before every install and upgrade |
+| `global.preflight.image` | the `ntctl` image | Image of the Job, pulled from `global.imageRegistry` when set |
+| `global.preflight.timeout` | `180` | Seconds the Job may run, image pull included |
+
+With `global.preflight.enabled` unset, nothing renders differently.
+`ntctl install` and `ntctl upgrade` run these checks themselves.
+
+The checks cannot see your intent, so work through the list below as well.
 
 - [ ] The chosen mode matches your data-residency, ownership, and multi-cluster
       requirements — see [Choose a model](/neuraltrust/deployment/overview#choose-a-model)
