@@ -45,13 +45,30 @@ affecting traffic. Switch to **Enforce** after reviewing the results. See
 <Step title="Implement the webhook adapter" titleSize="h2" id="1-implement-the-webhook-adapter">
 Portkey sends a JSON object containing `request`, `response`, `metadata`, and
 `eventType`. For `beforeRequestHook`, evaluate `request.json` as input. For
-`afterRequestHook`, evaluate `response.json` as output. Use the corresponding
-`text` field when a normalized JSON body is not available.
+`afterRequestHook`, `response.json` is a chat completion, which the Evaluate API
+does not accept as a payload: send each `choices[].message` as an `assistant`
+entry in `payload.messages`, the output shape the
+[Evaluate API](/trustguard/api/evaluate#request) documents, and keep its
+`tool_calls`. Use the corresponding `text` field when a normalized JSON body is
+not available.
 
 The following function shows the contract conversion. Deploy the equivalent in
 your webhook service and return its result as JSON:
 
 ```js
+// The Evaluate API reads `messages`, not `choices`: send every choice
+// as an assistant message, keeping any tool calls.
+function completionMessages(json) {
+  return (json?.choices ?? [])
+    .map((choice) => choice?.message)
+    .filter(Boolean)
+    .map(({ content, tool_calls }) => ({
+      role: "assistant",
+      content: content ?? "",
+      ...(tool_calls?.length ? { tool_calls } : {}),
+    }));
+}
+
 async function evaluatePortkey(event) {
   const isInput = event.eventType === "beforeRequestHook";
 
@@ -60,13 +77,24 @@ async function evaluatePortkey(event) {
     return { verdict: true, data: { skipped: "streaming" } };
   }
 
-  const source = isInput ? event.request : event.response;
-  const payload =
-    source?.json && Object.keys(source.json).length > 0
-      ? source.json
-      : isInput
-        ? { input: source?.text ?? "" }
-        : { messages: [{ role: "assistant", content: source?.text ?? "" }] };
+  let payload;
+  if (isInput) {
+    const json = event.request?.json;
+    payload =
+      json && Object.keys(json).length > 0
+        ? json
+        : { input: event.request?.text ?? "" };
+  } else {
+    const messages = completionMessages(event.response?.json);
+    payload =
+      messages.length > 0
+        ? { messages }
+        : {
+            messages: [
+              { role: "assistant", content: event.response?.text ?? "" },
+            ],
+          };
+  }
 
   const response = await fetch(`${process.env.TRUSTGUARD_URL}/v1/evaluate`, {
     method: "POST",
@@ -112,6 +140,13 @@ Sending `request.json` as `payload` is what puts the caller's whole `messages`
 array in front of the policy, so the evaluation is not limited to the newest
 message. See
 [Group the turns of a conversation](#3-group-the-turns-of-a-conversation).
+
+On the output leg the adapter sends every choice, so a completion requested
+with `n > 1` is evaluated as several `assistant` messages in one call, and a
+block on any of them blocks the whole response. Tool calls keep their `id`,
+`function.name`, and JSON-encoded `function.arguments`, so checks that read
+tool-call arguments still see the calls the model selected when it returns no
+text.
 
 Do not point `default.webhook` directly at `/v1/evaluate`. Portkey's hook event
 contains top-level fields that the Evaluate API does not accept, and the
@@ -258,9 +293,10 @@ timeout and in your token budget.
 
 The `afterRequestHook` event carries `request.json` alongside `response.json`, so
 an adapter can send the transcript and the completion together on the output leg
-rather than the completion alone. The sample sends only the completion, which is
-the smaller payload; send both if an Output-phase rule needs to judge the answer
-against the conversation that produced it.
+rather than the completion alone. The sample sends only the completion, as
+`assistant` messages, which is the smaller payload. If an Output-phase rule
+needs to judge the answer against the conversation that produced it, append
+those messages to `request.json.messages` and send both.
 </Step>
 
 <Step title="Configure failure behavior" titleSize="h2" id="4-configure-failure-behavior">
@@ -306,12 +342,14 @@ output also returns 446, but the provider has already processed the request.
 | LLM output | ✅ | ✅ | ❌ |
 | Tool-level | ⚠️ | ⚠️ | ❌ |
 
-The adapter evaluates Portkey's normalized request or response body. Tool
-definitions and model-selected tool calls are available only when Portkey
-includes them in that body, and a block stops the complete request or response,
-not an individual tool event. The adapter does not apply transformed payloads.
-Portkey does not support blocking output guardrails on streamed responses, so
-use non-streaming responses when output enforcement is required.
+The adapter evaluates Portkey's normalized request body, and the response's
+choices as `assistant` messages. Tool definitions and model-selected tool calls
+are available only when Portkey includes them in those bodies; the adapter
+keeps a choice's `tool_calls` on its message. A block stops the complete
+request or response, not an individual tool event. The adapter does not apply
+transformed payloads. Portkey does not support blocking output guardrails on
+streamed responses, so use non-streaming responses when output enforcement is
+required.
 
 Have the adapter skip its TrustGuard call on the response leg of a streamed
 request, using `event.request.isStreamingRequest` or
@@ -329,7 +367,7 @@ latency budget.
 | Portkey hook | TrustGuard call | Enforcement |
 | --- | --- | --- |
 | `before_request_hooks` | `direction: input`; `payload` is `request.json`, with `request.text` as a fallback | `verdict: false` with `deny: true` returns 446 before the provider call |
-| `after_request_hooks`, non-streaming | `direction: output`; `payload` is `response.json`, with `response.text` as an `assistant` message as a fallback | `verdict: false` with `deny: true` returns 446 instead of the completion |
+| `after_request_hooks`, non-streaming | `direction: output`; `payload.messages` holds one `assistant` message per `response.json.choices[]`, with its `content` and `tool_calls`, and `response.text` as an `assistant` message as a fallback | `verdict: false` with `deny: true` returns 446 instead of the completion |
 | `after_request_hooks`, streaming | No blocking output evaluation | Not enforced |
 
 ### Configuration
