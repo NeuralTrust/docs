@@ -46,8 +46,9 @@ affecting traffic. Switch to **Enforce** after reviewing the results. See
 <Step title="Screen the prompt on inbound" titleSize="h2" id="2-screen-the-prompt-on-inbound">
 `send-request` with `mode="new"` builds a fresh call to
 [`POST /v1/evaluate`](/trustguard/api/evaluate) and stores the response in a
-context variable. The `<choose>` block enforces the verdict: 403 on `block` and
-a body rewrite on `transform`.
+context variable. `set-variable` parses that response once into `guardResult`,
+and the `<choose>` block enforces the verdict: 403 on `block` and a body rewrite
+on `transform`.
 
 ```xml
 <inbound>
@@ -65,14 +66,15 @@ a body rewrite on `transform`.
       session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
     }))</set-body>
   </send-request>
+  <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
   <choose>
-    <when condition="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;()[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
+    <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
       <return-response>
         <set-status code="403" reason="Blocked by TrustGuard" />
       </return-response>
     </when>
-    <when condition="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;()[&quot;status&quot;].Value&lt;string&gt;() == &quot;transform&quot;)">
-      <set-body>@(((IResponse)context.Variables["guard"]).Body.As&lt;JObject&gt;()["transformed_payload"]["input"].Value&lt;string&gt;())</set-body>
+    <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;transform&quot;)">
+      <set-body>@(((JObject)context.Variables["guardResult"])["transformed_payload"]["input"].Value&lt;string&gt;())</set-body>
     </when>
   </choose>
 </inbound>
@@ -82,6 +84,11 @@ a body rewrite on `transform`.
 **`preserveContent: true` is not optional.** Without it the policy consumes the
 request body and your backend receives an empty request. The same applies to
 `context.Response.Body` on the outbound side.
+
+**Parse the TrustGuard response once.** `Body.As<JObject>()` on the `guard`
+response also consumes its body, so it cannot be read a second time and the
+`transform` branch cannot read `transformed_payload`. Store the parsed response
+with `set-variable` and read the variable in every `<when>`, as the sample does.
 </Warning>
 </Step>
 
@@ -114,8 +121,9 @@ rules do not run. Add a second `send-request` to `<outbound>`, set `direction` t
       session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
     }))</set-body>
   </send-request>
+  <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
   <choose>
-    <when condition="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;()[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
+    <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
       <return-response>
         <set-status code="403" reason="Blocked by TrustGuard" />
       </return-response>
@@ -197,7 +205,7 @@ not parse one out.
 | `<set-url>` | `{TRUSTGUARD_BASE_URL}/v1/evaluate` | The console shows the URL for your workspace |
 | `Authorization` | `Bearer <collector-api-key>` | The `tgk_…` collector key. Substitute a named value; do not commit the literal |
 | `mode="new"` | on `send-request` | Builds a fresh request instead of forwarding the incoming one |
-| `response-variable-name` | `guard` | The context variable both `<when>` conditions read |
+| `response-variable-name` | `guard` | The raw evaluate response. `set-variable` parses it once into `guardResult`, which the `<when>` conditions read |
 | `timeout="10"` | seconds | The worst-case latency this policy adds to a guarded request, per direction |
 
 The sample does not define fail-open or fail-closed behavior. If the evaluation
@@ -229,6 +237,7 @@ application tag, add an `attributes` object to the serialized body. See the
 | Symptom | Cause |
 |---|---|
 | The backend receives an empty request | `preserveContent: true` is missing on `context.Request.Body.As<string>()`, so the policy consumed the body |
+| Input masking never applies, or the policy can error on requests that are not blocked | The `guard` response is read with `Body.As<JObject>()` more than once, and the body is unavailable after the first read. Parse it once into a variable, as in the sample |
 | Completions are never inspected | Only the inbound policy is deployed. Add the outbound one |
 | Output-phase rules never fire | The outbound call still sends `direction: "input"`, or the policy has no Output phase rules |
 | A masking rule changed nothing on a completion | Expected. The outbound `<choose>` handles `block` only, so a `transform` verdict falls through and the completion is returned without masking |
