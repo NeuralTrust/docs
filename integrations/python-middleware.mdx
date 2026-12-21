@@ -47,8 +47,6 @@ Build the client once at module scope and reuse it. The middleware reads the bod
 requests a verdict, and handles it before calling the route handler:
 
 ```python
-import json
-
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 from trustguard import AsyncTrustGuard
@@ -69,7 +67,7 @@ async def trustguard_middleware(request: Request, call_next):
         if response.is_blocked:
             return JSONResponse({"detail": "Blocked by TrustGuard"}, status_code=403)
         if response.transformed_payload:
-            request._body = json.dumps(response.transformed_payload).encode()
+            request._body = response.transformed_payload["input"].encode()
     return await call_next(request)
 ```
 
@@ -79,8 +77,9 @@ Three parts of the example determine enforcement:
   recorded and the request reaches your handler anyway.
 - `request._body = …`: a [DLP](/trustguard/detectors/data-loss-prevention) rule
   masks by rewriting the payload, and `request._body` is where Starlette caches
-  the body it will hand the handler. Assign the transformed body so the route
-  receives the masked version.
+  the body it will hand the handler. `transformed_payload["input"]` is the masked
+  text of the original body, so assign it as is: the route receives the original
+  JSON with only the masked values changed, never the `{"input": …}` wrapper.
 - `AsyncTrustGuard`, not `TrustGuard`: in an async framework, the synchronous
   client blocks the event loop for the length of every evaluation, on every
   request.
@@ -216,7 +215,7 @@ handler receives one.
 | Async client | `AsyncTrustGuard(…)`, same arguments |
 | Call | `guard(payload, direction=…, protocol=…, consumer_id=…, session_id=…)` |
 | Verdict | `.is_blocked`, `.transformed_payload` |
-| Body rewrite | `request._body` on Starlette / FastAPI, set to the re-encoded `transformed_payload` |
+| Body rewrite | `request._body` on Starlette / FastAPI, set to `transformed_payload["input"]` encoded as bytes |
 
 A `block` verdict still returns HTTP `200` from TrustGuard. The `403` in the
 example is returned by your service. The full response carries `status`, `findings`,
@@ -262,7 +261,7 @@ provenance, is not available to middleware that runs before the handler.
 | Some AI traffic never appears | It did not arrive over HTTP. Background jobs, queue consumers, and internal calls bypass middleware; guard them with the [SDK](/sdks/trustguard/python) |
 | Output-phase rules never fire | The middleware only sends `direction="input"`. Add the second evaluation on the completion |
 | Findings appear but nothing is stopped | The policy is in **Observe** mode, or the middleware logs `is_blocked` and still awaits `call_next` |
-| A masking policy has no effect | `transformed_payload` is not written back to `request._body`, so the handler reads the original |
+| A masking policy has no effect | `transformed_payload["input"]` is not written back to `request._body`, so the handler reads the original |
 | An `ask` verdict did nothing | On an application collector, `ask` is advisory and requires application code. It never matches on output |
 | Every endpoint got slower | The middleware is not scoped to the AI routes, so health checks and assets pay an evaluation each |
 | Throughput collapsed under load | The synchronous `TrustGuard` client in an async framework. Use `AsyncTrustGuard` |
