@@ -205,9 +205,21 @@ local function sse_events(body)
   return events
 end
 
--- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic).
+-- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic
+-- Messages, Gemini): assistant text plus tool calls in the OpenAI shape. Tool-call arguments
+-- arrive in pieces and are accumulated per call (choice tool index, Anthropic content block
+-- index, Responses output index).
 local function sse_completion(events)
-  local text, calls, by_index = {}, {}, {}
+  local text, calls, acc_by = {}, {}, {}
+  local function acc_for(key, id, name)
+    local acc = acc_by[key]
+    if not acc then
+      acc = { id = id, type = "function", ["function"] = { name = name or "", arguments = "" } }
+      acc_by[key] = acc
+      calls[#calls + 1] = acc
+    end
+    return acc
+  end
   for _, e in ipairs(events) do
     if is_array(e.choices) then
       for _, ch in ipairs(e.choices) do
@@ -216,13 +228,7 @@ local function sse_completion(events)
           if type(d.content) == "string" then text[#text + 1] = d.content end
           if is_array(d.tool_calls) then
             for _, tc in ipairs(d.tool_calls) do
-              local idx = tc.index or 0
-              local acc = by_index[idx]
-              if not acc then
-                acc = { id = tc.id, type = "function", ["function"] = { name = "", arguments = "" } }
-                by_index[idx] = acc
-                calls[#calls + 1] = acc
-              end
+              local acc = acc_for("chat:" .. tostring(tc.index or 0), tc.id)
               local f = tc["function"] or {}
               if type(f.name) == "string" then acc["function"].name = acc["function"].name .. f.name end
               if type(f.arguments) == "string" then acc["function"].arguments = acc["function"].arguments .. f.arguments end
@@ -232,11 +238,32 @@ local function sse_completion(events)
       end
     elseif e.type == "response.output_text.delta" and type(e.delta) == "string" then
       text[#text + 1] = e.delta
-    elseif e.type == "content_block_delta" and type(e.delta) == "table" and type(e.delta.text) == "string" then
-      text[#text + 1] = e.delta.text
+    elseif e.type == "response.output_item.added" and type(e.item) == "table" and e.item.type == "function_call" then
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item.id), e.item.call_id or e.item.id, e.item.name)
+      if type(e.item.arguments) == "string" then acc["function"].arguments = e.item.arguments end
+    elseif e.type == "response.function_call_arguments.delta" and type(e.delta) == "string" then
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item_id), e.item_id)
+      acc["function"].arguments = acc["function"].arguments .. e.delta
+    elseif e.type == "response.function_call_arguments.done" and type(e.arguments) == "string" then
+      -- The full arguments repeat what the deltas carried: only fill a call that got none.
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item_id), e.item_id)
+      if acc["function"].arguments == "" then acc["function"].arguments = e.arguments end
+    elseif e.type == "content_block_start" and type(e.content_block) == "table" and e.content_block.type == "tool_use" then
+      acc_for("anth:" .. tostring(e.index or 0), e.content_block.id, e.content_block.name)
+    elseif e.type == "content_block_delta" and type(e.delta) == "table" then
+      if type(e.delta.text) == "string" then
+        text[#text + 1] = e.delta.text
+      elseif e.delta.type == "input_json_delta" and type(e.delta.partial_json) == "string" then
+        local acc = acc_for("anth:" .. tostring(e.index or 0))
+        acc["function"].arguments = acc["function"].arguments .. e.delta.partial_json
+      end
     elseif is_array(e.candidates) then
-      local t = extract_completion(e)
-      for _, s in ipairs(t) do text[#text + 1] = s.holder[s.key] end
+      local texts, gcalls = extract_completion(e)
+      for _, s in ipairs(texts) do text[#text + 1] = s.holder[s.key] end
+      for _, c in ipairs(gcalls) do
+        c.id = "call_" .. (#calls + 1)
+        calls[#calls + 1] = c
+      end
     end
   end
   return table.concat(text), calls
@@ -582,7 +609,11 @@ function Plugin:response(conf)
       end
     else
       local text, calls = sse_completion(events)
-      if text == "" and #calls == 0 then return end
+      if text == "" and #calls == 0 then
+        -- Events that yield no text and no tool call are a shape we cannot read: fail_mode decides.
+        if #events > 0 and failure(conf, "output", "unparsed_stream") then return end
+        return
+      end
       local m = { role = "assistant", content = text }
       if #calls > 0 then m.tool_calls = calls end
       payload = { messages = { m } }
