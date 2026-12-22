@@ -21,7 +21,7 @@ to a model provider bypass this integration.
 
 | Product | What it does in Portkey | What you can enforce |
 | --- | --- | --- |
-| **[TrustGuard](/trustguard/overview)** | Evaluates the request before the provider call and a non-streaming response before Portkey returns it | Monitor · Block |
+| **[TrustGuard](/trustguard/overview)** | Evaluates the request before the provider call and a non-streaming response before Portkey returns it | Monitor · Block · Redact |
 
 Policy can also apply across the turns of a conversation rather than to one
 message at a time, which requires the caller to send a session key — see
@@ -76,7 +76,9 @@ function maskedCompletion(json, messages) {
   const choices = (json?.choices ?? []).map((choice) => {
     if (!choice?.message) return choice;
     const masked = messages[next++];
-    return masked ? { ...choice, message: { ...choice.message, ...masked } } : choice;
+    const message = { ...choice.message, ...masked };
+    if (choice.message.content === null && masked.content === "") message.content = null;
+    return { ...choice, message };
   });
   return { ...json, choices };
 }
@@ -149,15 +151,26 @@ async function evaluatePortkey(event) {
   // On a transform, return the masked payload so Portkey forwards it.
   const masked = result.transformed_payload;
   if (result.status === "transform" && masked) {
-    if (isInput && event.request?.json) {
-      out.transformedData = {
-        request: { json: { ...event.request.json, ...masked } },
-      };
-    } else if (!isInput && event.response?.json && Array.isArray(masked.messages)) {
-      const json = maskedCompletion(event.response.json, masked.messages);
-      out.transformedData = {
-        response: { json, text: json.choices?.[0]?.message?.content ?? "" },
-      };
+    if (isInput) {
+      // A text-only request has no JSON body to replace.
+      const body = event.request?.json;
+      if (body && Object.keys(body).length > 0) {
+        out.transformedData = { request: { json: { ...body, ...masked } } };
+      }
+    } else {
+      const carried = (event.response?.json?.choices ?? []).filter((c) => c?.message);
+      if (
+        !Array.isArray(masked.messages) ||
+        masked.messages.length !== carried.length
+      ) {
+        // The mask cannot be applied to every choice: fail closed.
+        out.verdict = false;
+      } else {
+        const json = maskedCompletion(event.response.json, masked.messages);
+        out.transformedData = {
+          response: { json, text: json.choices?.[0]?.message?.content ?? "" },
+        };
+      }
     }
   }
   return out;
@@ -189,7 +202,10 @@ Portkey honours `transformedData.request` only on `beforeRequestHook` and
 body, so the adapter returns every field of the body, not only the masked ones.
 See Portkey's
 [Bring your own guardrails](https://portkey.ai/docs/product/guardrails/bring-your-own-guardrails).
-Streamed responses are not evaluated, so they are never masked.
+If the output mask cannot be applied to every choice of the completion, the
+adapter returns `verdict: false` rather than an unmasked completion. A request
+with no JSON body is not replaced. Streamed responses are not evaluated, so they
+are never masked.
 </Step>
 
 <Step title="Configure the BYOG hooks" titleSize="h2" id="2-configure-the-byog-hooks">
