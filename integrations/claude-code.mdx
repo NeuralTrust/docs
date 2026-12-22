@@ -35,7 +35,7 @@ settings do not accept an MCP URL.
 | --- | --- |
 | Egress to `{TRUSTGUARD_BASE_URL}` | The console shows the [base URL](/trustguard/api/evaluate#base-url) for your workspace. The plugin calls it from the machine where Claude Code runs. |
 | The **Claude Code** collector type | **Agent Security → Collectors → Catalog → Coding agents → Claude Code**. Create its `tgk_…` key on **Auth** and assign the policy on **Policies**. The key is shown once. |
-| MDM | Deploys `claude-code.json`, and optionally `managed-settings.json` and a pinned binary. |
+| MDM, or claude.ai managed settings | MDM deploys `claude-code.json`, and optionally `managed-settings.json` and a pinned binary. Without MDM, claude.ai managed settings can carry the plugin, the key, and the URL; see [Deploy without MDM](#deploy-without-mdm). |
 | Egress to GitHub Releases | On first use the plugin bootstrap downloads the platform `trustguard-claude-code` binary. |
 | An [MCP application](/trustgate/mcp/overview), if using TrustGate | Bind the required registries, then copy the endpoint from its **Connect** tab. |
 
@@ -122,6 +122,63 @@ the CLI. Claude Code skips server-managed settings entirely when
 `ANTHROPIC_BASE_URL` or any `CLAUDE_CODE_USE_*` variable is set. This includes
 sessions pointed at a TrustGate LLM proxy. Deploy the file path instead in
 that case.
+</Warning>
+
+### Deploy without MDM
+
+An Owner of a Claude Team or Enterprise organization can deploy the plugin,
+its binary, and the collector key from claude.ai alone, with no MDM and no
+file on each computer. Paste this JSON in claude.ai **Admin → Claude Code →
+Managed settings**, with the `tgk_…` key and the TrustGuard
+[base URL](/trustguard/api/evaluate#base-url) from the collector:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "neuraltrust": {
+      "source": {
+        "source": "github",
+        "repo": "NeuralTrust/trustguard-claude-code-plugin"
+      },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "trustguard@neuraltrust": true
+  },
+  "env": {
+    "TRUSTGUARD_API_KEY": "tgk_…",
+    "TRUSTGUARD_DATA_URL": "https://<your-trustguard-host>"
+  }
+}
+```
+
+- Claude Code fetches these settings when a member signs in with the
+  organization's claude.ai account, and again every hour. Members cannot
+  turn the plugin off or change the values. From Claude Code v2.1.315 it
+  applies the `env` values without asking each member to approve them.
+- At the start of each session the hook downloads the pinned binary from the
+  plugin's GitHub releases into `~/.trustguard/bin` and checks its SHA-256
+  before the first prompt, so the first prompt is evaluated. GitHub must be
+  reachable. If the download fails, the hook fails open.
+- The key and the URL reach the hook as the environment variables
+  `TRUSTGUARD_API_KEY` and `TRUSTGUARD_DATA_URL`.
+
+| Surface | Covered |
+| --- | --- |
+| Claude Code in a terminal or IDE | Yes |
+| The Code tab of Claude Desktop | Yes |
+| Claude Code on the web (cloud sessions) | Yes. Events carry `attributes.claude_code.remote` |
+| Chat, Cowork, Claude in Slack | No. They do not read Claude Code's managed settings |
+
+<Warning>
+Members signed in with another account, an API key, Bedrock, Vertex, or
+Foundry, or with `ANTHROPIC_BASE_URL` set, do not receive these settings and
+run without the plugin. Only a device policy closes that gap
+(`forceLoginOrgUUID`, deployed through MDM). Members can read the key in their
+Claude Code environment, as they can read it in the MDM file. A managed
+`claude-code.json` on the computer that carries a key wins over the `env`
+values.
 </Warning>
 
 ## Connect to TrustGate
@@ -266,8 +323,10 @@ gate to stop a prompt.
 **Limits.** The plugin does not support redaction or evaluate tool declarations.
 There is no hook for assistant output, so model responses, system prompts,
 token usage, and extended thinking are not evaluated. Route MCP through
-TrustGate if you need controls over the available tool set. The plugin does
-not run in claude.ai or Desktop; use the [Enterprise inference
+TrustGate if you need controls over the available tool set. The plugin runs
+wherever Claude Code runs: a terminal or IDE, the Code tab of Claude Desktop,
+and Claude Code on the web. It does not run in claude.ai Chat, Cowork, or
+Claude in Slack; use the [Enterprise inference
 hook](/integrations/claude-enterprise#inference-hook) to evaluate model requests
 across the organization.
 
@@ -288,13 +347,15 @@ policy's [detectors](/trustguard/concepts/detectors) decide the verdict.
 
 ### Configuration
 
-**Managed settings (plugin enablement only).** `managed-settings.json` carries
-`extraKnownMarketplaces` and `enabledPlugins`. It does not hold a collector key
-or an MCP URL.
+**Managed settings.** `managed-settings.json` carries
+`extraKnownMarketplaces` and `enabledPlugins`. It never holds an MCP URL.
+claude.ai managed settings can also carry the collector key and URL in `env`
+(`TRUSTGUARD_API_KEY`, `TRUSTGUARD_DATA_URL`); see [Deploy without
+MDM](#deploy-without-mdm).
 
 **`claude-code.json` (TrustGuard collector only).** Keys: `data_url`, `api_key`,
 `fail_mode`. When the managed file contains `api_key`, that key plus `data_url`
-and `fail_mode` are locked. A user file cannot replace them.
+and `fail_mode` are locked. A user file or the `env` values cannot replace them.
 `fail_mode: open` plus an empty hook body `{}` means allow; that is also the
 response when evaluate returns `allow`.
 
@@ -327,7 +388,8 @@ returns a connect link on the first call for a user without a stored credential.
 
 **Deployment ownership.** IT manages plugin enablement through
 `managed-settings.json` or server-managed settings, and deploys the organization
-collector key in `claude-code.json` through MDM. An Anthropic organization owner
+collector key in `claude-code.json` through MDM, or in the `env` of claude.ai
+managed settings. An Anthropic organization owner
 manages [organization connectors](/integrations/claude-enterprise#organization-connectors).
 
 Configure the application's available tools on **General** in the NeuralTrust
@@ -339,7 +401,9 @@ Limiter](/trustgate/policies/per-tool-rate-limiter) policy.
 
 The plugin stamps `source.application = claude-code-plugin` and a
 per-developer `consumer_id`. These values provide per-developer attribution in
-**Activity**.
+**Activity**. Events from Claude Code on the web, where the session runs in a
+cloud container, also carry `attributes.claude_code.remote = true` and, when
+Claude Code provides it, `attributes.claude_code.remote_session_id`.
 
 A gate on `claude-code` does not match the plugin. That value identifies Claude
 Code requests seen server-side by the Enterprise inference hook. Use a
@@ -364,7 +428,7 @@ parameter **Source application** set to `claude-code-plugin`.
 | Hooks fire but nothing reaches **Activity** | `claude-code.json` has no `tgk_…` key, so the binary allows without calling evaluate, or `data_url` is incorrect |
 | Hooks work locally but not over SSH / WSL | Hooks run on the remote host. The binary and config have to be there |
 | Bootstrap returns `{}` without running the binary | An unauthenticated GitHub Releases request can return `404` for a private fork. Set `TRUSTGUARD_GITHUB_TOKEN`; otherwise the bootstrap allows the action |
-| The plugin evaluates nothing in claude.ai or Desktop | Those surfaces have no lifecycle hooks. Use [Claude Enterprise](/integrations/claude-enterprise) |
+| The plugin evaluates nothing in claude.ai Chat, Cowork, or Claude in Slack | Those surfaces have no lifecycle hooks. Use [Claude Enterprise](/integrations/claude-enterprise) |
 | Claude Code shows TrustGate as *"Provided by a plugin"* | This is a local `claude mcp add` entry, not the organization connector. Confirm in `/mcp` |
 | MCP connects, no tools | Application has no bound registries, tool restrictions exclude everything, or the upstream connect link was never authorized |
 | `401` / repeated login on MCP | Wrong plane URL, revoked `ag_…` key, or `X-AG-Gateway-Slug` missing on Hybrid |
