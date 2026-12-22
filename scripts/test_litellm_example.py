@@ -47,7 +47,7 @@ def block_with_findings(request: httpx.Request) -> httpx.Response:
         'findings': [
             {
                 'source': {'kind': 'detector', 'plugin': 'prompt_guard', 'detector_id': 'd-1',
-                           'detector_name': 'Project Falcon', 'exception_name': 'Allow Falcon'},
+                           'detector_name': 'detector-name-x', 'exception_name': 'exception-name-x'},
                 'signal': {'type': 'jailbreak', 'confidence': 0.98, 'extra': 'x'},
                 'outcome': {'action': 'block'},
                 'evidence': {'flagged': [{'text': 'secret flagged text'}]},
@@ -153,7 +153,7 @@ class DocumentedGuardrailTests(unittest.IsolatedAsyncioTestCase):
             },
             {'source': {'kind': 'detector', 'plugin': 'dlp'}},
         ])
-        for leaked in ('secret flagged text', 'Falcon', 'extra'):
+        for leaked in ('secret flagged text', 'name-x', 'extra'):
             self.assertNotIn(leaked, json.dumps(detail))
 
     async def test_ask_with_malformed_findings_still_blocks(self) -> None:
