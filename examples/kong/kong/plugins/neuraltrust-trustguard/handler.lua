@@ -87,9 +87,10 @@ end
 
 -- Assistant text and tool calls of a provider response (OpenAI Chat / Responses,
 -- Anthropic Messages, Gemini, Cohere v2). texts[] keeps {holder, key} so a masked value
--- can be written back.
+-- can be written back; refs[] is parallel to calls[] and keeps {holder, key, obj} where the
+-- tool-call arguments live (obj: stored as an object, not as a JSON string).
 local function extract_completion(r)
-  local texts, calls = {}, {}
+  local texts, calls, refs = {}, {}, {}
   if is_array(r.choices) then
     for _, ch in ipairs(r.choices) do
       local m = type(ch) == "table" and ch.message
@@ -97,7 +98,10 @@ local function extract_completion(r)
         if type(m.content) == "string" and m.content ~= "" then texts[#texts + 1] = { holder = m, key = "content" } end
         if type(m.refusal) == "string" and m.refusal ~= "" then texts[#texts + 1] = { holder = m, key = "refusal" } end
         if is_array(m.tool_calls) then
-          for _, tc in ipairs(m.tool_calls) do calls[#calls + 1] = tc end
+          for _, tc in ipairs(m.tool_calls) do
+            calls[#calls + 1] = tc
+            refs[#refs + 1] = { holder = type(tc) == "table" and tc["function"] or nil, key = "arguments", obj = false }
+          end
         end
       end
     end
@@ -112,6 +116,7 @@ local function extract_completion(r)
       elseif type(o) == "table" and o.type == "function_call" then
         calls[#calls + 1] = { id = o.call_id or o.id or ("call_" .. i), type = "function",
           ["function"] = { name = o.name, arguments = type(o.arguments) == "string" and o.arguments or cjson.encode(o.arguments or {}) } }
+        refs[#refs + 1] = { holder = o, key = "arguments", obj = type(o.arguments) ~= "string" }
       end
     end
   elseif is_array(r.content) and r.type == "message" then
@@ -119,6 +124,7 @@ local function extract_completion(r)
       if type(p) == "table" and p.type == "text" and type(p.text) == "string" then texts[#texts + 1] = { holder = p, key = "text" } end
       if type(p) == "table" and p.type == "tool_use" then
         calls[#calls + 1] = { id = p.id, type = "function", ["function"] = { name = p.name, arguments = cjson.encode(p.input or {}) } }
+        refs[#refs + 1] = { holder = p, key = "input", obj = true }
       end
     end
   elseif is_array(r.candidates) then
@@ -130,6 +136,7 @@ local function extract_completion(r)
           if type(p) == "table" and type(p.functionCall) == "table" then
             calls[#calls + 1] = { id = fmt("call_%d_%d", i, j), type = "function",
               ["function"] = { name = p.functionCall.name, arguments = cjson.encode(p.functionCall.args or {}) } }
+            refs[#refs + 1] = { holder = p.functionCall, key = "args", obj = true }
           end
         end
       end
@@ -139,7 +146,42 @@ local function extract_completion(r)
       if type(p) == "table" and p.type == "text" and type(p.text) == "string" then texts[#texts + 1] = { holder = p, key = "text" } end
     end
   end
-  return texts, calls
+  return texts, calls, refs
+end
+
+-- Write the masked assistant message of an output evaluation back into the provider
+-- response `body`. We sent {messages = {{role = "assistant", content, tool_calls?}}}, so
+-- transformed_payload carries the masked text and the masked tool-call arguments. Returns
+-- the new body, or nil when anything does not line up (different tool-call count,
+-- unparseable arguments, a missing message, several text parts changed): the caller then
+-- applies transform_fallback and, by default, blocks.
+local function apply_masked_completion(tp, body, texts, calls, refs)
+  local msg = is_object(tp) and is_array(tp.messages) and tp.messages[1]
+  if type(msg) ~= "table" or type(msg.content) ~= "string" then return nil end
+  local tcs = is_array(msg.tool_calls) and msg.tool_calls or {}
+  if #tcs ~= #calls then return nil end
+  local args = {}
+  for i, tc in ipairs(tcs) do
+    local now = type(tc) == "table" and type(tc["function"]) == "table" and tc["function"].arguments
+    if type(now) ~= "string" then return nil end
+    local ref = refs[i]
+    if not (ref and type(ref.holder) == "table") then return nil end
+    if ref.obj then
+      local parsed = cjson.decode(now)
+      if not is_object(parsed) then return nil end
+      args[i] = parsed
+    else
+      args[i] = now
+    end
+  end
+  local parts = {}
+  for _, t in ipairs(texts) do parts[#parts + 1] = t.holder[t.key] end
+  if msg.content ~= table.concat(parts, "\n") then
+    if #texts ~= 1 then return nil end
+    texts[1].holder[texts[1].key] = msg.content
+  end
+  for i, a in ipairs(args) do refs[i].holder[refs[i].key] = a end
+  return cjson.encode(body)
 end
 
 -- Server-sent events: returns the list of decoded "data:" JSON objects.
@@ -553,7 +595,7 @@ function Plugin:response(conf)
         return cjson.encode(tp)
       end
     else
-      local texts, calls = extract_completion(body)
+      local texts, calls, refs = extract_completion(body)
       if #texts == 0 and #calls == 0 then return end
       local parts = {}
       for _, t in ipairs(texts) do parts[#parts + 1] = t.holder[t.key] end
@@ -561,20 +603,7 @@ function Plugin:response(conf)
       if #calls > 0 then m.tool_calls = calls end
       -- A raw provider response is rejected with 400; it must be sent as an assistant message.
       payload = { messages = { m } }
-      writer = function(tp)
-        local msg = is_object(tp) and is_array(tp.messages) and tp.messages[1]
-        if type(msg) ~= "table" or type(msg.content) ~= "string" or #texts ~= 1 then return nil end
-        -- Masked tool-call arguments cannot be written back safely across formats.
-        if is_array(msg.tool_calls) then
-          for i, tc in ipairs(msg.tool_calls) do
-            local o = calls[i] and calls[i]["function"] and calls[i]["function"].arguments
-            local n = type(tc) == "table" and tc["function"] and tc["function"].arguments
-            if o ~= n then return nil end
-          end
-        end
-        texts[1].holder[texts[1].key] = msg.content
-        return cjson.encode(body)
-      end
+      writer = function(tp) return apply_masked_completion(tp, body, texts, calls, refs) end
     end
   end
 
