@@ -41,6 +41,18 @@ def block(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={'status': 'block'})
 
 
+def block_with_findings(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={
+        'status': 'block', 'trace_id': 'trace-1', 'request_id': 'request-1',
+        'findings': [{
+            'source': {'kind': 'detector', 'plugin': 'prompt_guard'},
+            'signal': {'type': 'jailbreak', 'confidence': 0.98},
+            'outcome': {'action': 'block'},
+            'evidence': {'flagged': [{'text': 'secret flagged text'}]},
+        }],
+    })
+
+
 async def stream(*deltas: dict[str, object]) -> AsyncIterator[ModelResponseStream]:
     for delta in deltas:
         yield ModelResponseStream(id='completion-test', model='test-model', choices=[{'index': 0, 'delta': delta}])
@@ -104,6 +116,21 @@ class DocumentedGuardrailTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 await anext(iterator)
             self.assertEqual(error.exception.status_code, 400)
+
+    async def test_block_returns_findings_without_evidence(self) -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(block_with_findings)) as client:
+            with self.assertRaises(HTTPException) as error:
+                await guard(client).apply_guardrail(
+                    {'texts': ['hi']}, {'messages': [{'role': 'user', 'content': 'hi'}]}, 'request'
+                )
+        detail: Final = error.exception.detail
+        self.assertEqual(detail['trace_id'], 'trace-1')
+        self.assertEqual(detail['findings'], [{
+            'source': {'kind': 'detector', 'plugin': 'prompt_guard'},
+            'signal': {'type': 'jailbreak', 'confidence': 0.98},
+            'outcome': {'action': 'block'},
+        }])
+        self.assertNotIn('secret flagged text', json.dumps(detail))
 
     def test_streaming_defaults_to_incremental_diff(self) -> None:
         connector: Final = module.TrustGuard(
