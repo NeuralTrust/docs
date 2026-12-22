@@ -71,6 +71,7 @@ function maskResponse(tp) {
     var now = tcs[i] && tcs[i]['function'] && tcs[i]['function'].arguments;
     if (typeof now !== 'string') { return false; }
     var ref = c.toolRefs[i];
+    if (!ref || !ref.holder) { return false; }
     if (ref.obj) {
       var parsed = tgParse(now);
       if (!tgIsObject(parsed)) { return false; }
