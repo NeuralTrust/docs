@@ -45,7 +45,7 @@ return {
               description = "What to do with a transform verdict that is not (or cannot be) applied: block (default) or forward the original." } },
           { ask_policy = { type = "string", default = "forward", one_of = { "forward", "block" },
               description = "A gateway cannot prompt the user: forward (record only) or block." } },
-          { stream_policy = { type = "string", default = "allow", one_of = { "allow", "buffer", "reject" },
+          { stream_policy = { type = "string", default = "buffer", one_of = { "allow", "buffer", "reject" },
               description = "Requests with stream:true. allow: prompt evaluated, stream passes unevaluated. "
                 .. "buffer: the whole stream is buffered and evaluated before the client gets it. "
                 .. "reject: 400." } },

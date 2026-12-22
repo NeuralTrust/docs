@@ -205,41 +205,89 @@ local function sse_events(body)
   return events
 end
 
--- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic).
+local ANTHROPIC_EVENTS = { message_start = true, content_block_start = true, content_block_delta = true,
+  content_block_stop = true, message_delta = true, message_stop = true, ping = true, error = true }
+
+-- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic
+-- Messages, Gemini): assistant text plus tool calls in the OpenAI shape. Tool-call arguments
+-- arrive in pieces and are accumulated per call (choice tool index, Anthropic content block
+-- index, Responses output index). Responses `.done` text is read only for a part that got no
+-- deltas. `known` says whether any event had a provider shape we recognise, so an empty but
+-- valid completion is told apart from a stream we cannot read.
+
 local function sse_completion(events)
-  local text, calls, by_index = {}, {}, {}
+  local text, calls, acc_by, known, delta_seen = {}, {}, {}, false, {}
+  local function acc_for(key, id, name)
+    local acc = acc_by[key]
+    if not acc then
+      acc = { id = id, type = "function", ["function"] = { name = name or "", arguments = "" } }
+      acc_by[key] = acc
+      calls[#calls + 1] = acc
+    end
+    return acc
+  end
   for _, e in ipairs(events) do
+    if is_array(e.choices) or is_array(e.candidates) or (type(e.type) == "string"
+        and (e.type:sub(1, 9) == "response." or ANTHROPIC_EVENTS[e.type])) then
+      known = true
+    end
     if is_array(e.choices) then
       for _, ch in ipairs(e.choices) do
         local d = type(ch) == "table" and ch.delta
         if type(d) == "table" then
           if type(d.content) == "string" then text[#text + 1] = d.content end
+          if type(d.refusal) == "string" then text[#text + 1] = d.refusal end
           if is_array(d.tool_calls) then
             for _, tc in ipairs(d.tool_calls) do
-              local idx = tc.index or 0
-              local acc = by_index[idx]
-              if not acc then
-                acc = { id = tc.id, type = "function", ["function"] = { name = "", arguments = "" } }
-                by_index[idx] = acc
-                calls[#calls + 1] = acc
+              if type(tc) == "table" then
+                local acc = acc_for("chat:" .. tostring(ch.index or 0) .. ":" .. tostring(tc.index or 0), tc.id)
+                local f = type(tc["function"]) == "table" and tc["function"] or {}
+                if type(f.name) == "string" then acc["function"].name = acc["function"].name .. f.name end
+                if type(f.arguments) == "string" then acc["function"].arguments = acc["function"].arguments .. f.arguments end
               end
-              local f = tc["function"] or {}
-              if type(f.name) == "string" then acc["function"].name = acc["function"].name .. f.name end
-              if type(f.arguments) == "string" then acc["function"].arguments = acc["function"].arguments .. f.arguments end
             end
           end
         end
       end
-    elseif e.type == "response.output_text.delta" and type(e.delta) == "string" then
+    elseif (e.type == "response.output_text.delta" or e.type == "response.refusal.delta") and type(e.delta) == "string" then
+      if e.delta ~= "" then delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] = true end
       text[#text + 1] = e.delta
-    elseif e.type == "content_block_delta" and type(e.delta) == "table" and type(e.delta.text) == "string" then
-      text[#text + 1] = e.delta.text
+    elseif e.type == "response.output_text.done" or e.type == "response.refusal.done" then
+      local full = e.type == "response.output_text.done" and e.text or e.refusal
+      if type(full) == "string" and not delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] then
+        text[#text + 1] = full
+      end
+    elseif e.type == "response.output_item.added" and type(e.item) == "table" and e.item.type == "function_call" then
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item.id), e.item.call_id or e.item.id, e.item.name)
+      if type(e.item.arguments) == "string" then acc["function"].arguments = e.item.arguments end
+    elseif e.type == "response.function_call_arguments.delta" and type(e.delta) == "string" then
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item_id), e.item_id)
+      acc["function"].arguments = acc["function"].arguments .. e.delta
+    elseif e.type == "response.function_call_arguments.done" and type(e.arguments) == "string" then
+      -- The full arguments repeat what the deltas carried: only fill a call that got none.
+      local acc = acc_for("resp:" .. tostring(e.output_index or e.item_id), e.item_id)
+      if acc["function"].arguments == "" then acc["function"].arguments = e.arguments end
+    elseif e.type == "content_block_start" and type(e.content_block) == "table" and e.content_block.type == "text" then
+      if type(e.content_block.text) == "string" then text[#text + 1] = e.content_block.text end
+    elseif e.type == "content_block_start" and type(e.content_block) == "table" and e.content_block.type == "tool_use" then
+      acc_for("anth:" .. tostring(e.index or 0), e.content_block.id, e.content_block.name)
+    elseif e.type == "content_block_delta" and type(e.delta) == "table" then
+      if type(e.delta.text) == "string" then
+        text[#text + 1] = e.delta.text
+      elseif e.delta.type == "input_json_delta" and type(e.delta.partial_json) == "string" then
+        local acc = acc_for("anth:" .. tostring(e.index or 0))
+        acc["function"].arguments = acc["function"].arguments .. e.delta.partial_json
+      end
     elseif is_array(e.candidates) then
-      local t = extract_completion(e)
-      for _, s in ipairs(t) do text[#text + 1] = s.holder[s.key] end
+      local texts, gcalls = extract_completion(e)
+      for _, s in ipairs(texts) do text[#text + 1] = s.holder[s.key] end
+      for _, c in ipairs(gcalls) do
+        c.id = "call_" .. (#calls + 1)
+        calls[#calls + 1] = c
+      end
     end
   end
-  return table.concat(text), calls
+  return table.concat(text), calls, known
 end
 
 local function first_jsonrpc(events)
@@ -581,8 +629,13 @@ function Plugin:response(conf)
         return "event: message\ndata: " .. cjson.encode(tp) .. "\n\n"
       end
     else
-      local text, calls = sse_completion(events)
-      if text == "" and #calls == 0 then return end
+      local text, calls, known = sse_completion(events)
+      if text == "" and #calls == 0 then
+        -- No provider shape we recognise: we cannot read the stream, so fail_mode decides.
+        -- A recognised stream with no text and no tool call is an empty completion.
+        if #events > 0 and not known and failure(conf, "output", "unparsed_stream") then return end
+        return
+      end
       local m = { role = "assistant", content = text }
       if #calls > 0 then m.tool_calls = calls end
       payload = { messages = { m } }
