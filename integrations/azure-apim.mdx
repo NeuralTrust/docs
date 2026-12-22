@@ -16,7 +16,7 @@ tools or expose individual shell commands and tool calls from an agent.
 
 | Product | What it does in Azure APIM | What you can enforce |
 | --- | --- | --- |
-| **[TrustGuard](/trustguard/overview)** | Evaluates the request body on `<inbound>` and the response body on `<outbound>` against the assigned [policy](/trustguard/concepts/policies), from a `send-request` call in the policy chain | Monitor · Block · Redact input |
+| **[TrustGuard](/trustguard/overview)** | Evaluates the request body on `<inbound>` and the response body on `<outbound>` against the assigned [policy](/trustguard/concepts/policies), from a `send-request` call in the policy chain | Monitor · Block · Redact input and output |
 
 ## Before you start
 
@@ -121,7 +121,7 @@ evaluates `200` JSON responses in the OpenAI chat-completions shape.
 <outbound>
   <choose>
     <when condition="@(context.Response.StatusCode == 200 &amp;&amp; context.Response.Headers.GetValueOrDefault(&quot;Content-Type&quot;, &quot;&quot;).Contains(&quot;application/json&quot;))">
-      <send-request mode="new" response-variable-name="guard" timeout="10" ignore-error="true">
+      <send-request mode="new" response-variable-name="guardOutput" timeout="10" ignore-error="true">
         <set-url>{TRUSTGUARD_BASE_URL}/v1/evaluate</set-url>
         <set-method>POST</set-method>
         <set-header name="Authorization" exists-action="override">
@@ -139,7 +139,7 @@ evaluates `200` JSON responses in the OpenAI chat-completions shape.
         }))</set-body>
       </send-request>
       <choose>
-        <when condition="@(context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;) == null || context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;).StatusCode / 100 != 2)">
+        <when condition="@(context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guardOutput&quot;) == null || context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guardOutput&quot;).StatusCode / 100 != 2)">
           <return-response>
             <set-status code="503" reason="TrustGuard evaluation unavailable" />
             <set-header name="Content-Type" exists-action="override">
@@ -149,7 +149,7 @@ evaluates `200` JSON responses in the OpenAI chat-completions shape.
           </return-response>
         </when>
       </choose>
-      <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
+      <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guardOutput&quot;]).Body.As&lt;JObject&gt;())" />
       <choose>
         <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
           <return-response>
@@ -206,7 +206,7 @@ curl -i https://<apim-host>/<api-path>/chat/completions \
 | Surface | Monitor | Block | Redact |
 | --- | :--: | :--: | :--: |
 | LLM input | ✅ | ✅ | ✅ |
-| LLM output | ⚠️ | ⚠️ | ✅ |
+| LLM output | ⚠️ | ⚠️ | ⚠️ |
 | Tool call | ➖ | ➖ | ➖ |
 | Tool result | ➖ | ➖ | ➖ |
 
@@ -222,7 +222,7 @@ user.
 | APIM section | TrustGuard call | What you can stop | Enforcement |
 | --- | --- | --- | --- |
 | `<inbound>` | `protocol: llm`, `direction: input`, `{ "input": "<raw request body>" }` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII in the prompt ([DLP](/trustguard/detectors/data-loss-prevention)) | **Block** returns `403`; `transform` rewrites the body |
-| `<outbound>` | `protocol: llm`, `direction: output`, `{ "messages": [{ "role": "assistant", "content": "<raw response body>" }] }` | Leaked system prompts, toxic or off-topic completions | **Block** returns `403`; `transform` rewrites `choices[0].message.content` |
+| `<outbound>` | `protocol: llm`, `direction: output`, `{ "messages": [{ "role": "assistant", "content": "<choices[0].message.content>" }] }` | Leaked system prompts, toxic or off-topic completions | **Block** returns `403`; `transform` rewrites `choices[0].message.content` |
 
 Both sections call [`POST /v1/evaluate`](/trustguard/api/evaluate) with the
 collector `tgk_…` key, and the policy's
@@ -246,13 +246,15 @@ not parse one out.
 | `<set-url>` | `{TRUSTGUARD_BASE_URL}/v1/evaluate` | The console shows the URL for your workspace |
 | `Authorization` | `Bearer <collector-api-key>` | The `tgk_…` collector key. Substitute a named value; do not commit the literal |
 | `mode="new"` | on `send-request` | Builds a fresh request instead of forwarding the incoming one |
-| `response-variable-name` | `guard` | The raw evaluate response. `set-variable` parses it once into `guardResult`, which the `<when>` conditions read |
+| `response-variable-name` | `guard` inbound, `guardOutput` outbound | The raw evaluate response. `set-variable` parses it once into `guardResult`, which the `<when>` conditions read |
 | `timeout="10"` | seconds | The worst-case latency this policy adds to a guarded request, per direction |
 
 The sample fails closed. `ignore-error="true"` keeps the policy in control when the
 evaluate call times out or fails, and a missing or non-2xx response returns `503`
 with `{"error":"TrustGuard evaluation unavailable"}`. The request or completion
-is not forwarded.
+is not forwarded. Outbound responses that are not `200` `application/json`, such as streamed
+completions, pass through unevaluated, and an unparseable `2xx` evaluate body makes
+APIM answer `500`, which forwards nothing.
 
 **Scope.** Attach the policy at the global, product, API, or operation scope. At
 API scope, it covers every operation on that API. Per-operation policies must be
@@ -282,7 +284,7 @@ application tag, add an `attributes` object to the serialized body. See the
 | Input masking never applies, or the policy can error on requests that are not blocked | The `guard` response is read with `Body.As<JObject>()` more than once, and the body is unavailable after the first read. Parse it once into a variable, as in the sample |
 | Completions are never inspected | Only the inbound policy is deployed. Add the outbound one |
 | Output-phase rules never fire | The outbound call still sends `direction: "input"`, or the policy has no Output phase rules |
-| A masking rule changed nothing on a completion | The response is not a `200` JSON chat completion with `choices[0].message.content`, or it is streamed, so the outbound policy skips it |
+| A masking rule changed nothing on a completion | The policy is in Observe mode, or the response is not a `200` JSON chat completion with `choices[0].message.content`, or it is streamed, so the outbound policy skips it |
 | `401` from `/v1/evaluate` | Missing or invalid collector key in the `Authorization` header |
 | `403` from `/v1/evaluate` | The key is real but inactive or expired |
 | `400` from `/v1/evaluate` | The endpoint rejects unknown top-level fields. Send only the keys in the sample |
