@@ -116,7 +116,8 @@ local function extract_completion(r)
       elseif type(o) == "table" and o.type == "function_call" then
         calls[#calls + 1] = { id = o.call_id or o.id or ("call_" .. i), type = "function",
           ["function"] = { name = o.name, arguments = type(o.arguments) == "string" and o.arguments or cjson.encode(o.arguments or {}) } }
-        refs[#refs + 1] = { holder = o, key = "arguments", obj = type(o.arguments) ~= "string" }
+        -- No arguments field: there is nothing to write back, so the ref is skipped.
+        refs[#refs + 1] = { holder = o, key = "arguments", obj = type(o.arguments) ~= "string", skip = o.arguments == nil }
       end
     end
   elseif is_array(r.content) and r.type == "message" then
@@ -166,7 +167,9 @@ local function apply_masked_completion(tp, body, texts, calls, refs)
     if type(now) ~= "string" then return nil end
     local ref = refs[i]
     if not (ref and type(ref.holder) == "table") then return nil end
-    if ref.obj then
+    if ref.skip then
+      args[i] = false
+    elseif ref.obj then
       local parsed = cjson.decode(now)
       if not is_object(parsed) then return nil end
       args[i] = parsed
@@ -180,7 +183,9 @@ local function apply_masked_completion(tp, body, texts, calls, refs)
     if #texts ~= 1 then return nil end
     texts[1].holder[texts[1].key] = msg.content
   end
-  for i, a in ipairs(args) do refs[i].holder[refs[i].key] = a end
+  for i = 1, #tcs do
+    if args[i] ~= false then refs[i].holder[refs[i].key] = args[i] end
+  end
   return cjson.encode(body)
 end
 

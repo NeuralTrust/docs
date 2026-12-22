@@ -363,7 +363,7 @@ reads `status` from the body:
 | `fail_mode` | `closed` | See [Failure behavior](#failure-behavior) |
 | `evaluate_input` / `evaluate_output` | `true` | Evaluate requests and responses |
 | `protocol` | `auto` | JSON-RPC 2.0 bodies go as `mcp`, others as `llm`. Or force `llm` or `mcp` |
-| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, or tool results, and Indirect Prompt Injection does not run |
+| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, or tool results, and Indirect Prompt Injection does not run. Request masking needs `payload_mode=full`: with `minimal` there is no provider body to forward, so a `transform` verdict falls to `transform_fallback` |
 | `mask_request` / `mask_response` | `true` | Apply `transform` verdicts to the request or response, including response tool-call arguments |
 | `transform_fallback` | `block` | `block` or `forward` when a `transform` is not applied. `forward` sends the original, unmasked body |
 | `ask_policy` | `forward` | `forward` or `block` |
@@ -417,7 +417,7 @@ and can be blocked or masked.
 | `stream_policy` | Result |
 |---|---|
 | `allow` | The stream reaches the client as it is generated, and the completion is not evaluated. `X-TrustGuard-Output-Status: unevaluated_stream` |
-| `buffer` | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides |
+| `buffer` | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides, and by default that blocks |
 | `reject` | **400** |
 
 Responses that are not streamed are always buffered while the plugin runs on a
@@ -448,8 +448,8 @@ Kong. If the chain from your certificate to the CA has more intermediates than
 | No application in **Activity** | The route has no auth plugin, or `consumer_id_source` is `none` |
 | No **User** in **Activity** | No `jwt` plugin on the route and no `user_id_header` set |
 | Streams arrive in one piece | `stream_policy: buffer`. Use `allow` to stream without evaluating the completion |
-| Masking changed nothing | `mask_request` / `mask_response` is set to `false`, `payload_mode` is `minimal`, `transform_fallback` is `forward`, or the response was streamed with `stream_policy: allow` |
-| A response is blocked after a `transform` verdict | The masked values could not be applied (different tool-call count, invalid tool-call arguments, or several text parts changed) and `transform_fallback` is `block`. The trace in **Activity** shows the verdict |
+| Masking changed nothing | `mask_request` / `mask_response` is set to `false`, `transform_fallback` is `forward`, or the response was streamed with `stream_policy: allow` |
+| A response is blocked after a `transform` verdict | The masked values could not be applied (different tool-call count, invalid tool-call arguments, or several text parts changed), or `payload_mode` is `minimal` and the request has a `transform` verdict, and `transform_fallback` is `block`. The trace in **Activity** shows the verdict |
 | **426** "Please use HTTPS protocol" | The route allows only `https`, the Kong Enterprise 3.14 default |
 
 ## Alternative: Kong AI Custom Guardrail
