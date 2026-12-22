@@ -208,9 +208,13 @@ end
 -- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic
 -- Messages, Gemini): assistant text plus tool calls in the OpenAI shape. Tool-call arguments
 -- arrive in pieces and are accumulated per call (choice tool index, Anthropic content block
--- index, Responses output index).
+-- index, Responses output index). `known` says whether any event had a provider shape we
+-- recognise, so an empty but valid completion is told apart from a stream we cannot read.
+local ANTHROPIC_EVENTS = { message_start = true, content_block_start = true, content_block_delta = true,
+  content_block_stop = true, message_delta = true, message_stop = true, ping = true, error = true }
+
 local function sse_completion(events)
-  local text, calls, acc_by = {}, {}, {}
+  local text, calls, acc_by, known = {}, {}, {}, false
   local function acc_for(key, id, name)
     local acc = acc_by[key]
     if not acc then
@@ -221,6 +225,10 @@ local function sse_completion(events)
     return acc
   end
   for _, e in ipairs(events) do
+    if is_array(e.choices) or is_array(e.candidates) or (type(e.type) == "string"
+        and (e.type:sub(1, 9) == "response." or ANTHROPIC_EVENTS[e.type])) then
+      known = true
+    end
     if is_array(e.choices) then
       for _, ch in ipairs(e.choices) do
         local d = type(ch) == "table" and ch.delta
@@ -229,15 +237,17 @@ local function sse_completion(events)
           if type(d.refusal) == "string" then text[#text + 1] = d.refusal end
           if is_array(d.tool_calls) then
             for _, tc in ipairs(d.tool_calls) do
-              local acc = acc_for("chat:" .. tostring(tc.index or 0), tc.id)
-              local f = tc["function"] or {}
-              if type(f.name) == "string" then acc["function"].name = acc["function"].name .. f.name end
-              if type(f.arguments) == "string" then acc["function"].arguments = acc["function"].arguments .. f.arguments end
+              if type(tc) == "table" then
+                local acc = acc_for("chat:" .. tostring(ch.index or 0) .. ":" .. tostring(tc.index or 0), tc.id)
+                local f = type(tc["function"]) == "table" and tc["function"] or {}
+                if type(f.name) == "string" then acc["function"].name = acc["function"].name .. f.name end
+                if type(f.arguments) == "string" then acc["function"].arguments = acc["function"].arguments .. f.arguments end
+              end
             end
           end
         end
       end
-    elseif e.type == "response.output_text.delta" and type(e.delta) == "string" then
+    elseif (e.type == "response.output_text.delta" or e.type == "response.refusal.delta") and type(e.delta) == "string" then
       text[#text + 1] = e.delta
     elseif e.type == "response.output_item.added" and type(e.item) == "table" and e.item.type == "function_call" then
       local acc = acc_for("resp:" .. tostring(e.output_index or e.item.id), e.item.call_id or e.item.id, e.item.name)
@@ -267,7 +277,7 @@ local function sse_completion(events)
       end
     end
   end
-  return table.concat(text), calls
+  return table.concat(text), calls, known
 end
 
 local function first_jsonrpc(events)
@@ -609,10 +619,11 @@ function Plugin:response(conf)
         return "event: message\ndata: " .. cjson.encode(tp) .. "\n\n"
       end
     else
-      local text, calls = sse_completion(events)
+      local text, calls, known = sse_completion(events)
       if text == "" and #calls == 0 then
-        -- Events that yield no text and no tool call are a shape we cannot read: fail_mode decides.
-        if #events > 0 and failure(conf, "output", "unparsed_stream") then return end
+        -- No provider shape we recognise: we cannot read the stream, so fail_mode decides.
+        -- A recognised stream with no text and no tool call is an empty completion.
+        if #events > 0 and not known and failure(conf, "output", "unparsed_stream") then return end
         return
       end
       local m = { role = "assistant", content = text }
