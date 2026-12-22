@@ -95,38 +95,56 @@ with `set-variable` and read the variable in every `<when>`, as the sample does.
 <Step title="Screen the completion on outbound" titleSize="h2" id="3-screen-the-completion-on-outbound">
 Deploying step 2 alone evaluates prompts but not completions, so Output-phase
 rules do not run. Add a second `send-request` to `<outbound>`, set `direction` to
-`output`, and read `context.Response.Body`.
+`output`, and read the completion text from `context.Response.Body`. The sample
+evaluates `200` JSON responses in the OpenAI chat-completions shape.
 
 | Inbound | Outbound |
 |---|---|
 | Sits in `<inbound>` | Sits in `<outbound>` |
 | `direction = "input"` | `direction = "output"` |
 | `context.Request.Body` | `context.Response.Body` |
-| Body sent as `payload.input` | Body sent as an `assistant` message in `payload.messages` |
-| `<when>` branches for `block` **and** `transform` | `block` only. A `transform` verdict falls through and the completion is returned without masking |
+| Body sent as `payload.input` | `choices[0].message.content` sent as an `assistant` message in `payload.messages` |
+| `<when>` branches for `block` **and** `transform` | `<when>` branches for `block` **and** `transform`. `transform` writes the masked text into `choices[0].message.content` |
 
 ```xml
 <outbound>
-  <send-request mode="new" response-variable-name="guard" timeout="10">
-    <set-url>{TRUSTGUARD_BASE_URL}/v1/evaluate</set-url>
-    <set-method>POST</set-method>
-    <set-header name="Authorization" exists-action="override">
-      <value>Bearer {COLLECTOR_API_KEY}</value>
-    </set-header>
-    <set-body>@(JsonConvert.SerializeObject(new {
-      protocol = "llm",
-      direction = "output",
-      payload = new { messages = new[] { new { role = "assistant", content = context.Response.Body.As&lt;string&gt;(preserveContent: true) } } },
-      consumer_id = context.Subscription?.Id ?? "",
-      session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
-    }))</set-body>
-  </send-request>
-  <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
   <choose>
-    <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
-      <return-response>
-        <set-status code="403" reason="Blocked by TrustGuard" />
-      </return-response>
+    <when condition="@(context.Response.StatusCode == 200 &amp;&amp; context.Response.Headers.GetValueOrDefault(&quot;Content-Type&quot;, &quot;&quot;).Contains(&quot;application/json&quot;))">
+      <send-request mode="new" response-variable-name="guard" timeout="10">
+        <set-url>{TRUSTGUARD_BASE_URL}/v1/evaluate</set-url>
+        <set-method>POST</set-method>
+        <set-header name="Authorization" exists-action="override">
+          <value>Bearer {COLLECTOR_API_KEY}</value>
+        </set-header>
+        <set-body>@(JsonConvert.SerializeObject(new {
+          protocol = "llm",
+          direction = "output",
+          payload = new { messages = new[] { new {
+            role = "assistant",
+            content = (string)context.Response.Body.As&lt;JObject&gt;(preserveContent: true).SelectToken(&quot;choices[0].message.content&quot;) ?? &quot;&quot;
+          } } },
+          consumer_id = context.Subscription?.Id ?? "",
+          session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
+        }))</set-body>
+      </send-request>
+      <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
+      <choose>
+        <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
+          <return-response>
+            <set-status code="403" reason="Blocked by TrustGuard" />
+          </return-response>
+        </when>
+        <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;transform&quot;)">
+          <set-body>@{
+            var body = context.Response.Body.As&lt;JObject&gt;(preserveContent: true);
+            var content = body.SelectToken(&quot;choices[0].message.content&quot;);
+            if (content != null) {
+              content.Replace(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;transformed_payload&quot;][&quot;messages&quot;][0][&quot;content&quot;]);
+            }
+            return body.ToString();
+          }</set-body>
+        </when>
+      </choose>
     </when>
   </choose>
 </outbound>
@@ -166,13 +184,14 @@ curl -i https://<apim-host>/<api-path>/chat/completions \
 | Surface | Monitor | Block | Redact |
 | --- | :--: | :--: | :--: |
 | LLM input | ✅ | ✅ | ✅ |
-| LLM output | ⚠️ | ⚠️ | ❌ |
+| LLM output | ⚠️ | ⚠️ | ✅ |
 | Tool call | ➖ | ➖ | ➖ |
 | Tool result | ➖ | ➖ | ➖ |
 
 The inbound policy applies `transformed_payload.input`, so it supports input
-redaction. The outbound sample handles `block` only and does not redact model
-output. It also does not buffer streamed completions or expose individual tool
+redaction. The outbound policy applies `transformed_payload.messages[0].content`
+to `choices[0].message.content`, so it supports redaction of non-streamed chat
+completions. The sample does not buffer streamed completions or expose individual tool
 events. An `ask` verdict is recorded and allowed because APIM cannot prompt a
 user.
 
@@ -181,7 +200,7 @@ user.
 | APIM section | TrustGuard call | What you can stop | Enforcement |
 | --- | --- | --- | --- |
 | `<inbound>` | `protocol: llm`, `direction: input`, `{ "input": "<raw request body>" }` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII in the prompt ([DLP](/trustguard/detectors/data-loss-prevention)) | **Block** returns `403`; `transform` rewrites the body |
-| `<outbound>` | `protocol: llm`, `direction: output`, `{ "messages": [{ "role": "assistant", "content": "<raw response body>" }] }` | Leaked system prompts, toxic or off-topic completions | **Block** returns `403` |
+| `<outbound>` | `protocol: llm`, `direction: output`, `{ "messages": [{ "role": "assistant", "content": "<raw response body>" }] }` | Leaked system prompts, toxic or off-topic completions | **Block** returns `403`; `transform` rewrites `choices[0].message.content` |
 
 Both sections call [`POST /v1/evaluate`](/trustguard/api/evaluate) with the
 collector `tgk_…` key, and the policy's
@@ -190,12 +209,12 @@ selects which detector phase runs, so an Output-phase rule never fires on a call
 that sends `input`. TrustGuard returns `200` for every successful evaluation,
 including a `block` verdict. The APIM policy returns the 403.
 
-The complete serialized body, including the provider envelope, is sent as
-`payload.input` on inbound and as the `content` of an `assistant` message on
-outbound. Do not send the response body as `payload.input`: `input` is read as
+The complete serialized request body is sent as `payload.input` on inbound. On
+outbound, the completion text (`choices[0].message.content`) is sent as the
+`content` of an `assistant` message. Do not send the response body as `payload.input`: `input` is read as
 the user's message, and Toxicity Detection and Custom Moderation
 read only `assistant` text on Output, so they skip it without inspecting it.
-TrustGuard also accepts a full provider body directly; the documented policy does
+TrustGuard also accepts a full provider body directly; the inbound policy does
 not parse one out.
 
 ### Configuration
@@ -240,7 +259,7 @@ application tag, add an `attributes` object to the serialized body. See the
 | Input masking never applies, or the policy can error on requests that are not blocked | The `guard` response is read with `Body.As<JObject>()` more than once, and the body is unavailable after the first read. Parse it once into a variable, as in the sample |
 | Completions are never inspected | Only the inbound policy is deployed. Add the outbound one |
 | Output-phase rules never fire | The outbound call still sends `direction: "input"`, or the policy has no Output phase rules |
-| A masking rule changed nothing on a completion | Expected. The outbound `<choose>` handles `block` only, so a `transform` verdict falls through and the completion is returned without masking |
+| A masking rule changed nothing on a completion | The response is not a `200` JSON chat completion with `choices[0].message.content`, or it is streamed, so the outbound policy skips it |
 | `401` from `/v1/evaluate` | Missing or invalid collector key in the `Authorization` header |
 | `403` from `/v1/evaluate` | The key is real but inactive or expired |
 | `400` from `/v1/evaluate` | The endpoint rejects unknown top-level fields. Send only the keys in the sample |
