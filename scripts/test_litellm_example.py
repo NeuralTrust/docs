@@ -44,13 +44,22 @@ def block(request: httpx.Request) -> httpx.Response:
 def block_with_findings(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json={
         'status': 'block', 'trace_id': 'trace-1', 'request_id': 'request-1',
-        'findings': [{
-            'source': {'kind': 'detector', 'plugin': 'prompt_guard'},
-            'signal': {'type': 'jailbreak', 'confidence': 0.98},
-            'outcome': {'action': 'block'},
-            'evidence': {'flagged': [{'text': 'secret flagged text'}]},
-        }],
+        'findings': [
+            {
+                'source': {'kind': 'detector', 'plugin': 'prompt_guard', 'detector_id': 'd-1',
+                           'detector_name': 'Project Falcon', 'exception_name': 'Allow Falcon'},
+                'signal': {'type': 'jailbreak', 'confidence': 0.98, 'extra': 'x'},
+                'outcome': {'action': 'block'},
+                'evidence': {'flagged': [{'text': 'secret flagged text'}]},
+            },
+            {'source': {'kind': 'detector', 'plugin': 'dlp'}, 'not_executed': True},
+            'not a finding',
+        ],
     })
+
+
+def block_with_malformed_findings(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json={'status': 'ask', 'trace_id': 'trace-1', 'findings': {'x': 1}})
 
 
 async def stream(*deltas: dict[str, object]) -> AsyncIterator[ModelResponseStream]:
@@ -117,20 +126,39 @@ class DocumentedGuardrailTests(unittest.IsolatedAsyncioTestCase):
                 await anext(iterator)
             self.assertEqual(error.exception.status_code, 400)
 
-    async def test_block_returns_findings_without_evidence(self) -> None:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(block_with_findings)) as client:
+    async def block_detail(self, handler, **options) -> dict:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             with self.assertRaises(HTTPException) as error:
-                await guard(client).apply_guardrail(
+                await module.TrustGuard(
+                    api_base='https://guard.test', api_key='test', http_client=client,
+                    guardrail_name='test', event_hook=['pre_call'], default_on=True, **options,
+                ).apply_guardrail(
                     {'texts': ['hi']}, {'messages': [{'role': 'user', 'content': 'hi'}]}, 'request'
                 )
-        detail: Final = error.exception.detail
+        self.assertEqual(error.exception.status_code, 400)
+        return error.exception.detail
+
+    async def test_block_leaves_findings_out_by_default(self) -> None:
+        detail: Final = await self.block_detail(block_with_findings)
         self.assertEqual(detail['trace_id'], 'trace-1')
-        self.assertEqual(detail['findings'], [{
-            'source': {'kind': 'detector', 'plugin': 'prompt_guard'},
-            'signal': {'type': 'jailbreak', 'confidence': 0.98},
-            'outcome': {'action': 'block'},
-        }])
-        self.assertNotIn('secret flagged text', json.dumps(detail))
+        self.assertNotIn('findings', detail)
+
+    async def test_block_findings_keep_only_allowlisted_fields(self) -> None:
+        detail: Final = await self.block_detail(block_with_findings, include_findings=True)
+        self.assertEqual(detail['findings'], [
+            {
+                'source': {'kind': 'detector', 'plugin': 'prompt_guard', 'detector_id': 'd-1'},
+                'signal': {'type': 'jailbreak', 'confidence': 0.98},
+                'outcome': {'action': 'block'},
+            },
+            {'source': {'kind': 'detector', 'plugin': 'dlp'}},
+        ])
+        for leaked in ('secret flagged text', 'Falcon', 'extra'):
+            self.assertNotIn(leaked, json.dumps(detail))
+
+    async def test_ask_with_malformed_findings_still_blocks(self) -> None:
+        detail: Final = await self.block_detail(block_with_malformed_findings, include_findings=True)
+        self.assertEqual(detail['findings'], [])
 
     def test_streaming_defaults_to_incremental_diff(self) -> None:
         connector: Final = module.TrustGuard(
