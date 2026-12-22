@@ -205,16 +205,18 @@ local function sse_events(body)
   return events
 end
 
--- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic
--- Messages, Gemini): assistant text plus tool calls in the OpenAI shape. Tool-call arguments
--- arrive in pieces and are accumulated per call (choice tool index, Anthropic content block
--- index, Responses output index). `known` says whether any event had a provider shape we
--- recognise, so an empty but valid completion is told apart from a stream we cannot read.
 local ANTHROPIC_EVENTS = { message_start = true, content_block_start = true, content_block_delta = true,
   content_block_stop = true, message_delta = true, message_stop = true, ping = true, error = true }
 
+-- Reassemble an LLM completion from SSE chunks (OpenAI Chat, OpenAI Responses, Anthropic
+-- Messages, Gemini): assistant text plus tool calls in the OpenAI shape. Tool-call arguments
+-- arrive in pieces and are accumulated per call (choice tool index, Anthropic content block
+-- index, Responses output index). Responses `.done` text is read only for a part that got no
+-- deltas. `known` says whether any event had a provider shape we recognise, so an empty but
+-- valid completion is told apart from a stream we cannot read.
+
 local function sse_completion(events)
-  local text, calls, acc_by, known = {}, {}, {}, false
+  local text, calls, acc_by, known, delta_seen = {}, {}, {}, false, {}
   local function acc_for(key, id, name)
     local acc = acc_by[key]
     if not acc then
@@ -248,7 +250,13 @@ local function sse_completion(events)
         end
       end
     elseif (e.type == "response.output_text.delta" or e.type == "response.refusal.delta") and type(e.delta) == "string" then
+      delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] = true
       text[#text + 1] = e.delta
+    elseif e.type == "response.output_text.done" or e.type == "response.refusal.done" then
+      local full = e.type == "response.output_text.done" and e.text or e.refusal
+      if type(full) == "string" and not delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] then
+        text[#text + 1] = full
+      end
     elseif e.type == "response.output_item.added" and type(e.item) == "table" and e.item.type == "function_call" then
       local acc = acc_for("resp:" .. tostring(e.output_index or e.item.id), e.item.call_id or e.item.id, e.item.name)
       if type(e.item.arguments) == "string" then acc["function"].arguments = e.item.arguments end
@@ -259,6 +267,8 @@ local function sse_completion(events)
       -- The full arguments repeat what the deltas carried: only fill a call that got none.
       local acc = acc_for("resp:" .. tostring(e.output_index or e.item_id), e.item_id)
       if acc["function"].arguments == "" then acc["function"].arguments = e.arguments end
+    elseif e.type == "content_block_start" and type(e.content_block) == "table" and e.content_block.type == "text" then
+      if type(e.content_block.text) == "string" then text[#text + 1] = e.content_block.text end
     elseif e.type == "content_block_start" and type(e.content_block) == "table" and e.content_block.type == "tool_use" then
       acc_for("anth:" .. tostring(e.index or 0), e.content_block.id, e.content_block.name)
     elseif e.type == "content_block_delta" and type(e.delta) == "table" then
