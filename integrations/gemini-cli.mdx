@@ -72,8 +72,9 @@ gemini extensions install https://github.com/NeuralTrust/trustguard-gemini-cli-p
 
 Gemini CLI asks for consent because the extension ships hooks; `--consent`
 accepts it in a script. On the first hook event the bootstrap downloads the
-pinned release binary into `~/.trustguard/bin` and evaluates from the next event
-on. Then write the key config to `~/.trustguard/gemini-cli.json` and `chmod 600`
+pinned release binary into `~/.trustguard/bin` and waits up to 12 seconds for it,
+so the first prompt is evaluated too. If the binary is not ready by then,
+`fail_mode` applies. Then write the key config to `~/.trustguard/gemini-cli.json` and `chmod 600`
 it:
 
 ```json
@@ -116,8 +117,7 @@ An MDM deployment consists of four components:
 | Windows | `%ProgramData%\TrustGuard\gemini-cli.json` | `C:\ProgramData\gemini-cli\settings.json` |
 
 **Gemini CLI system settings.** System settings override user and workspace
-settings, so hooks declared here cannot be removed by the developer, and
-`hooksConfig.enabled` set here cannot be turned off:
+settings:
 
 ```json
 {
@@ -137,9 +137,8 @@ The full file is
 [`docs/enterprise-settings.json`](https://github.com/NeuralTrust/trustguard-gemini-cli-plugin/blob/main/docs/enterprise-settings.json)
 in the extension repo. `admin.secureModeEnabled: true` in the same file removes
 YOLO mode and the *always allow* options, so an **Ask** verdict is always
-answered by a person. A developer can still point Gemini CLI at another system
-file with `GEMINI_CLI_SYSTEM_SETTINGS_PATH`; deploy a wrapper script that pins
-the variable if that matters in your environment.
+answered by a person. Deploy Gemini CLI through a wrapper script that fixes the
+location of the system settings file.
 
 ## Set up governed tool access (TrustGate MCP)
 
@@ -312,12 +311,27 @@ This table describes the TrustGuard extension, not the TrustGate connections.
 | Tool result | ✅ | ✅ | ❌ |
 
 **Ask.** Gemini CLI honours an `ask` decision on `BeforeTool`: it opens its own
-confirmation prompt and shows the TrustGuard reason beside it. Gates with
-**Ask**, and DLP findings under the default `transform_action: "ask"`, therefore
-reach the developer as a question. An `ask` on `BeforeAgent` does not stop the
+confirmation prompt and shows the TrustGuard reason beside it. This needs an
+interactive session; in scripts and headless runs use **Block**. An `ask` on `BeforeAgent` does not stop the
 prompt: Gemini CLI has no confirmation dialog for that event, so the prompt is
 submitted with the message shown in the terminal and appended as context. Use a
 **Block** gate to stop a prompt.
+
+**Mask.** The hooks cannot rewrite a prompt or a tool call. `transform_action` in
+`gemini-cli.json` sets what happens when a masking rule matches:
+
+| `transform_action` | Prompt | Tool call | Tool result |
+| --- | --- | --- | --- |
+| `deny` | Blocked | Blocked | Withheld |
+| `ask` | Continues with a warning | Gemini CLI asks for confirmation | Withheld |
+| `allow` | Continues with a warning | Runs with a warning | Reaches the model |
+
+The default is `deny`. Versions up to 0.1.8 default to `ask`, so set it
+explicitly if you run one.
+
+**Files.** When a tool reads a PDF or an image, the extension also sends the file
+itself, up to 6 MB, so Document Analyzer can inspect it before the model does. A
+larger file follows `fail_mode`. This needs a version later than 0.1.8.
 
 **Limits.** The extension does not support redaction and does not evaluate
 tool declarations. The `AfterModel` hook exists but fires per streamed chunk,
@@ -329,13 +343,14 @@ controls on that side.
 | Gemini CLI event | TrustGuard | What you can stop | Enforcement |
 | --- | --- | --- | --- |
 | `BeforeAgent` | `protocol: llm`, `direction: input` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII pasted into the agent ([DLP](/trustguard/detectors/data-loss-prevention)) | **Block** with `decision: "deny"` |
-| `BeforeTool` (`run_shell_command`) | `protocol: all`, `{ "input": "<command>" }`, `direction: input` | Dangerous or out-of-policy shell commands. `tool.name` is `run_shell_command` | **Block** or **Ask** |
+| `BeforeTool` (`run_shell_command`) | `protocol: mcp`, `tools/call`, `direction: input` | Dangerous or out-of-policy shell commands. `tool.name` is `run_shell_command` | **Block** or **Ask** |
 | `BeforeTool` (MCP and other built-in tools) | `protocol: mcp`, `tools/call`, `direction: input` | Risky MCP tool calls, and built-in tools such as `write_file` or `web_fetch` | **Block** or **Ask** |
 | `AfterTool` | `protocol: mcp`, tool result, `direction: output` | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) in tool output, and sensitive data in results, before the model consumes it | **Block**. The reason replaces the result the model sees. Ask gates do not match on output |
 
 For an MCP tool, `tool.name` is the name the server itself uses, taken from
 Gemini CLI's `mcp_context`; the server name travels separately as
-`attributes.mcp.server`. Gate on the short tool name. The policy's
+`attributes.mcp.server`, and its address, without credentials or query, as
+`attributes.tool.server_url`. Gate on the short tool name. The policy's
 [detectors](/trustguard/concepts/detectors) decide the verdict.
 
 ### Configuration
@@ -344,20 +359,24 @@ Gemini CLI's `mcp_context`; the server name travels separately as
 `fail_mode`, plus the optional settings below. It never holds TrustGate values.
 When the managed file includes `api_key`:
 
-- **Locked:** `api_key`, `data_url`, `fail_mode`. A user file and environment
-  variables cannot replace them.
+- **Locked:** everything that decides how a rule is applied, including `api_key`,
+  `data_url`, `fail_mode`, `transform_action`, `timeout_ms` and `events`. A user
+  file and environment variables cannot replace them. Versions up to 0.1.8 lock
+  `api_key`, `data_url` and `fail_mode` only.
 - **User-overridable settings** may still be loaded from
-  `~/.trustguard/gemini-cli.json`: `timeout_ms`, `transform_action`,
-  `report_notice`, `events`, `consumer_id`.
+  `~/.trustguard/gemini-cli.json`: `report_notice` and `consumer_id`.
 
 Without a managed file, all configuration is loaded from
 `~/.trustguard/gemini-cli.json` (`chmod 600`). `fail_mode: open` plus an empty
 hook body `{}` means allow; that is also the response when evaluate returns
 `allow`.
 
+With `fail_mode: "closed"`, the hook denies any event it cannot have evaluated:
+TrustGuard is unreachable, there is no API key, or the binary is not installed.
+
 **Binary discovery.** The bootstrap checks `PATH`, then `~/.trustguard/bin`
 under the stable name, then the versioned name it downloads to. If the download
-fails, the bootstrap fails open and warns on stderr.
+fails, the bootstrap follows `fail_mode` and warns on stderr.
 
 **Remote sessions.** Over SSH or WSL, the hooks run on the remote host. An
 MDM-deployed binary on the Mac does not cover that session. The config and
@@ -389,11 +408,13 @@ policy **Test** tab with Extra parameter **Source application** set to
 | Symptom | Cause |
 | --- | --- |
 | An `ask` gate on a prompt did not stop it | There is no confirmation dialog at `BeforeAgent`. Use a **Block** gate |
-| Hooks fire but nothing reaches **Activity** | `gemini-cli.json` has no `tgk_…` key, so the binary allows without calling evaluate, or `data_url` is incorrect |
+| Hooks fire but nothing reaches **Activity** | `gemini-cli.json` has no `tgk_…` key, or `data_url` is incorrect. With `fail_mode: "open"` the binary then allows without an evaluation |
+| Everything is denied with "no API key on this machine" | `fail_mode` is `closed` and `gemini-cli.json` has no `tgk_…` key. Deploy the key |
+| A masking policy blocks prompts | Expected with `transform_action: "deny"`, the default. Set `"ask"` to continue with a warning |
 | `/hooks panel` lists nothing | The extension was installed in a running session, or `hooksConfig.enabled` is false in a settings file the system file does not override. Start a new session |
 | Every tool call is denied with a Node error | `node` is not on the `PATH` Gemini CLI inherited. Gemini CLI treats a hook exit code above 1 as a denial. Install Node where the agent runs |
 | Hooks work locally but not over SSH / WSL | Hooks run on the remote host. The binary and config have to be there |
-| Bootstrap answers `{}` without running the binary | The pinned release could not be downloaded, or the checksum did not match. The bootstrap allows the action and says why on stderr |
+| Bootstrap answers without running the binary | The pinned release could not be downloaded, or the checksum did not match. The bootstrap follows `fail_mode` and says why on stderr |
 | The MCP sign-in never opens | The application uses an API key, not OAuth, or the `401` challenge was swallowed by a proxy. Check the application's **Auth** tab |
 | Model requests return `401` through the gateway | `GEMINI_API_KEY` is not the application's `ag_…` key, or the key was revoked. Gemini CLI sends it as `x-goog-api-key`, which the LLM plane accepts |
 | `Invalid auth method selected` on start | Recent Gemini CLI versions reject `GOOGLE_API_KEY` together with a base URL. Use `GEMINI_API_KEY` |
