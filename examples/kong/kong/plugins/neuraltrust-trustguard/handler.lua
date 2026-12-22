@@ -250,7 +250,7 @@ local function sse_completion(events)
         end
       end
     elseif (e.type == "response.output_text.delta" or e.type == "response.refusal.delta") and type(e.delta) == "string" then
-      delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] = true
+      if e.delta ~= "" then delta_seen[tostring(e.output_index) .. ":" .. tostring(e.content_index)] = true end
       text[#text + 1] = e.delta
     elseif e.type == "response.output_text.done" or e.type == "response.refusal.done" then
       local full = e.type == "response.output_text.done" and e.text or e.refusal
