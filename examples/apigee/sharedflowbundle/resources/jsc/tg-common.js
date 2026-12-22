@@ -65,6 +65,7 @@ function textOf(c) {
 function extractCompletion(r) {
   var texts = [];      // [{holder, key}] - locations of assistant text
   var toolCalls = [];
+  var toolRefs = [];   // parallel to toolCalls: {holder, key, obj} where the arguments live (obj: stored as an object)
   var i, j, p;
   if (r.choices instanceof Array) {                         // OpenAI Chat Completions
     for (i = 0; i < r.choices.length; i++) {
@@ -72,7 +73,13 @@ function extractCompletion(r) {
       if (!m) { continue; }
       if (typeof m.content === 'string' && m.content !== '') { texts.push({ holder: m, key: 'content' }); }
       if (typeof m.refusal === 'string' && m.refusal !== '') { texts.push({ holder: m, key: 'refusal' }); }
-      if (m.tool_calls instanceof Array) { toolCalls = toolCalls.concat(m.tool_calls); }
+      if (m.tool_calls instanceof Array) {
+        for (j = 0; j < m.tool_calls.length; j++) {
+          var tc = m.tool_calls[j];
+          toolCalls.push(tc);
+          toolRefs.push({ holder: tc && tc['function'], key: 'arguments', obj: false });
+        }
+      }
     }
   } else if (r.output instanceof Array) {                   // OpenAI Responses
     for (i = 0; i < r.output.length; i++) {
@@ -85,6 +92,7 @@ function extractCompletion(r) {
       } else if (o && o.type === 'function_call') {
         toolCalls.push({ id: o.call_id || o.id || ('call_' + i), type: 'function',
           'function': { name: o.name, arguments: typeof o.arguments === 'string' ? o.arguments : JSON.stringify(o.arguments || {}) } });
+        toolRefs.push({ holder: o, key: 'arguments', obj: typeof o.arguments !== 'string' });
       }
     }
   } else if (r.content instanceof Array && r.type === 'message') { // Anthropic Messages
@@ -93,6 +101,7 @@ function extractCompletion(r) {
       if (p && p.type === 'text' && typeof p.text === 'string') { texts.push({ holder: p, key: 'text' }); }
       if (p && p.type === 'tool_use') {
         toolCalls.push({ id: p.id, type: 'function', 'function': { name: p.name, arguments: JSON.stringify(p.input || {}) } });
+        toolRefs.push({ holder: p, key: 'input', obj: true });
       }
     }
   } else if (r.candidates instanceof Array) {               // Gemini
@@ -105,6 +114,7 @@ function extractCompletion(r) {
         if (p && p.functionCall) {
           toolCalls.push({ id: 'call_' + i + '_' + j, type: 'function',
             'function': { name: p.functionCall.name, arguments: JSON.stringify(p.functionCall.args || {}) } });
+          toolRefs.push({ holder: p.functionCall, key: 'args', obj: true });
         }
       }
     }
@@ -114,7 +124,7 @@ function extractCompletion(r) {
       if (p && p.type === 'text' && typeof p.text === 'string') { texts.push({ holder: p, key: 'text' }); }
     }
   }
-  return { texts: texts, toolCalls: toolCalls };
+  return { texts: texts, toolCalls: toolCalls, toolRefs: toolRefs };
 }
 
 

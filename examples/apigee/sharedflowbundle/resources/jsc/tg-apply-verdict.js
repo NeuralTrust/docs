@@ -55,24 +55,36 @@ function maskResponse(tp) {
     return true;
   }
   // LLM output: we sent {messages:[{role:'assistant', content, tool_calls?}]}, so the masked
-  // text has to be written back into the provider response. Only done when the completion
-  // came from exactly one text location (the common single-choice case).
+  // text and tool-call arguments are written back into the provider response. Anything that
+  // does not line up (different tool-call count, unparseable arguments, several text parts
+  // changed) returns false: the response is left untouched and the caller blocks it.
   var msg = tp.messages && tp.messages[0];
   if (!msg || typeof msg.content !== 'string') { return false; }
   var body = tgParse(tgStr('response.content'));
   if (!tgIsObject(body)) { return false; }
   var c = extractCompletion(body);
-  // Masked tool-call arguments cannot be written back safely across provider formats:
-  // report "not masked" so transform_fallback decides.
   var tcs = msg.tool_calls instanceof Array ? msg.tool_calls : [];
-  for (var i = 0; i < tcs.length; i++) {
-    var orig = c.toolCalls[i] && c.toolCalls[i]['function'] && c.toolCalls[i]['function'].arguments;
+  if (tcs.length !== c.toolCalls.length) { return false; }
+  var args = [];
+  var i;
+  for (i = 0; i < tcs.length; i++) {
     var now = tcs[i] && tcs[i]['function'] && tcs[i]['function'].arguments;
-    if (orig !== now) { return false; }
+    if (typeof now !== 'string') { return false; }
+    var ref = c.toolRefs[i];
+    if (ref.obj) {
+      var parsed = tgParse(now);
+      if (!tgIsObject(parsed)) { return false; }
+      args.push(parsed);
+    } else {
+      args.push(now);
+    }
   }
-  if (c.texts.length === 0 && msg.content === '') { return false; }
-  if (c.texts.length !== 1 || tgStr('trustguard.output.text_locations') !== '1') { return false; }
-  c.texts[0].holder[c.texts[0].key] = msg.content;
+  var texts = [];
+  for (i = 0; i < c.texts.length; i++) { texts.push(c.texts[i].holder[c.texts[i].key]); }
+  var textChanged = msg.content !== texts.join('\n');
+  if (textChanged && (c.texts.length !== 1 || tgStr('trustguard.output.text_locations') !== '1')) { return false; }
+  if (textChanged) { c.texts[0].holder[c.texts[0].key] = msg.content; }
+  for (i = 0; i < args.length; i++) { c.toolRefs[i].holder[c.toolRefs[i].key] = args[i]; }
   setBody('response', JSON.stringify(body));
   return true;
 }
@@ -111,13 +123,13 @@ function main() {
   }
   if (status === 'transform') {
     var done = false;
-    if (direction === 'input' && tgProp('mask_request', 'false') === 'true') {
+    if (direction === 'input' && tgProp('mask_request', 'true') === 'true') {
       done = maskRequest(r.transformed_payload);
-    } else if (direction === 'output' && tgProp('mask_response', 'false') === 'true') {
+    } else if (direction === 'output' && tgProp('mask_response', 'true') === 'true') {
       done = maskResponse(r.transformed_payload);
     }
     tgSet('trustguard.' + direction + '.masked', done ? 'true' : 'false');
-    if (!done && tgProp('transform_fallback', 'forward') === 'block') {
+    if (!done && tgProp('transform_fallback', 'block') === 'block') {
       tgSet('trustguard.action', 'block');
       return;
     }
