@@ -72,7 +72,11 @@ app.use(async (req, res, next) => {
     return res.status(403).json({ detail: "Blocked by TrustGuard" });
   }
   if (response.transformedPayload) {
-    req.body = JSON.parse(response.transformedPayload.input as string);
+    const masked = response.transformedPayload.input;
+    if (typeof masked !== "string") {
+      return res.status(503).json({ detail: "TrustGuard mask could not be applied" });
+    }
+    req.body = JSON.parse(masked);
   }
   next();
 });
@@ -87,12 +91,13 @@ The following lines determine what the middleware evaluates and enforces:
   received, not the prompt your handler will build from it.
 - `if (response.isBlocked)`: without it, the finding is recorded and the request
   reaches the model anyway.
-- `req.body = JSON.parse(response.transformedPayload.input as string)`: a
+- `req.body = JSON.parse(masked)`: a
   [DLP](/trustguard/detectors/data-loss-prevention) rule masks by rewriting the
   payload. `transformedPayload` carries the key you sent, so `input` holds the
   masked body as a JSON string. Parse it back so the handler receives the
   rewritten body with its original fields. `transformedPayload` is absent unless
-  a Transform rule changed the payload.
+  a Transform rule changed the payload. If it arrives without a string `input`,
+  the middleware returns 503 instead of forwarding the unmasked body.
 
 `consumerId` routes the request to a per-application policy and attributes the
 finding to a person in **Activity**; `sessionId` groups the turns of one
