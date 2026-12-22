@@ -52,7 +52,7 @@ on `transform`.
 
 ```xml
 <inbound>
-  <send-request mode="new" response-variable-name="guard" timeout="10">
+  <send-request mode="new" response-variable-name="guard" timeout="10" ignore-error="true">
     <set-url>{TRUSTGUARD_BASE_URL}/v1/evaluate</set-url>
     <set-method>POST</set-method>
     <set-header name="Authorization" exists-action="override">
@@ -66,6 +66,17 @@ on `transform`.
       session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
     }))</set-body>
   </send-request>
+  <choose>
+    <when condition="@(context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;) == null || context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;).StatusCode / 100 != 2)">
+      <return-response>
+        <set-status code="503" reason="TrustGuard evaluation unavailable" />
+        <set-header name="Content-Type" exists-action="override">
+          <value>application/json</value>
+        </set-header>
+        <set-body>{"error":"TrustGuard evaluation unavailable"}</set-body>
+      </return-response>
+    </when>
+  </choose>
   <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
   <choose>
     <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
@@ -110,7 +121,7 @@ evaluates `200` JSON responses in the OpenAI chat-completions shape.
 <outbound>
   <choose>
     <when condition="@(context.Response.StatusCode == 200 &amp;&amp; context.Response.Headers.GetValueOrDefault(&quot;Content-Type&quot;, &quot;&quot;).Contains(&quot;application/json&quot;))">
-      <send-request mode="new" response-variable-name="guard" timeout="10">
+      <send-request mode="new" response-variable-name="guard" timeout="10" ignore-error="true">
         <set-url>{TRUSTGUARD_BASE_URL}/v1/evaluate</set-url>
         <set-method>POST</set-method>
         <set-header name="Authorization" exists-action="override">
@@ -127,6 +138,17 @@ evaluates `200` JSON responses in the OpenAI chat-completions shape.
           session_id = context.Request.Headers.GetValueOrDefault("X-Session-Id", "")
         }))</set-body>
       </send-request>
+      <choose>
+        <when condition="@(context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;) == null || context.Variables.GetValueOrDefault&lt;IResponse&gt;(&quot;guard&quot;).StatusCode / 100 != 2)">
+          <return-response>
+            <set-status code="503" reason="TrustGuard evaluation unavailable" />
+            <set-header name="Content-Type" exists-action="override">
+              <value>application/json</value>
+            </set-header>
+            <set-body>{"error":"TrustGuard evaluation unavailable"}</set-body>
+          </return-response>
+        </when>
+      </choose>
       <set-variable name="guardResult" value="@(((IResponse)context.Variables[&quot;guard&quot;]).Body.As&lt;JObject&gt;())" />
       <choose>
         <when condition="@(((JObject)context.Variables[&quot;guardResult&quot;])[&quot;status&quot;].Value&lt;string&gt;() == &quot;block&quot;)">
@@ -227,9 +249,10 @@ not parse one out.
 | `response-variable-name` | `guard` | The raw evaluate response. `set-variable` parses it once into `guardResult`, which the `<when>` conditions read |
 | `timeout="10"` | seconds | The worst-case latency this policy adds to a guarded request, per direction |
 
-The sample does not define fail-open or fail-closed behavior. If the evaluation
-times out or errors, no branch in `<choose>` handles the missing verdict. Before
-enabling Enforce, add a branch that either passes the request or returns a 5xx.
+The sample fails closed. `ignore-error="true"` keeps the policy in control when the
+evaluate call times out or fails, and a missing or non-2xx response returns `503`
+with `{"error":"TrustGuard evaluation unavailable"}`. The request or completion
+is not forwarded.
 
 **Scope.** Attach the policy at the global, product, API, or operation scope. At
 API scope, it covers every operation on that API. Per-operation policies must be
@@ -265,7 +288,7 @@ application tag, add an `attributes` object to the serialized body. See the
 | `400` from `/v1/evaluate` | The endpoint rejects unknown top-level fields. Send only the keys in the sample |
 | No events in **Activity** | No policy assigned to the collector, or `{TRUSTGUARD_BASE_URL}` was never substituted |
 | Every request shares one session, or none | Callers are not sending `X-Session-Id`, so the header default `""` is what ships |
-| Guarded requests stall for about 10s | The evaluate call is timing out, and the sample has no error branch. Configure fail-open or fail-closed behavior. See [Configuration](#configuration) |
+| `503` with `TrustGuard evaluation unavailable` | The evaluate call timed out (about 10s) or returned a non-2xx response, and the policy fails closed. Check `{TRUSTGUARD_BASE_URL}` and the collector key. See [Configuration](#configuration) |
 
 ## Related
 
