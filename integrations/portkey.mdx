@@ -21,7 +21,7 @@ to a model provider bypass this integration.
 
 | Product | What it does in Portkey | What you can enforce |
 | --- | --- | --- |
-| **[TrustGuard](/trustguard/overview)** | Evaluates the request before the provider call and a non-streaming response before Portkey returns it | Monitor · Block |
+| **[TrustGuard](/trustguard/overview)** | Evaluates the request before the provider call and a non-streaming response before Portkey returns it | Monitor · Block · Redact |
 
 Policy can also apply across the turns of a conversation rather than to one
 message at a time, which requires the caller to send a session key — see
@@ -45,13 +45,44 @@ affecting traffic. Switch to **Enforce** after reviewing the results. See
 <Step title="Implement the webhook adapter" titleSize="h2" id="1-implement-the-webhook-adapter">
 Portkey sends a JSON object containing `request`, `response`, `metadata`, and
 `eventType`. For `beforeRequestHook`, evaluate `request.json` as input. For
-`afterRequestHook`, evaluate `response.json` as output. Use the corresponding
-`text` field when a normalized JSON body is not available.
+`afterRequestHook`, `response.json` is a chat completion, which the Evaluate API
+does not accept as a payload: send each `choices[].message` as an `assistant`
+entry in `payload.messages`, the output shape the
+[Evaluate API](/trustguard/api/evaluate#request) documents, and keep its
+`tool_calls`. Use the corresponding `text` field when a normalized JSON body is
+not available.
 
 The following function shows the contract conversion. Deploy the equivalent in
 your webhook service and return its result as JSON:
 
 ```js
+// The Evaluate API reads `messages`, not `choices`: send every choice
+// as an assistant message, keeping any tool calls.
+function completionMessages(json) {
+  return (json?.choices ?? [])
+    .map((choice) => choice?.message)
+    .filter(Boolean)
+    .map(({ content, tool_calls }) => ({
+      role: "assistant",
+      content: content ?? "",
+      ...(tool_calls?.length ? { tool_calls } : {}),
+    }));
+}
+
+// Portkey replaces the whole body with `transformedData`, so rebuild the
+// completion with each masked message in place of the original one.
+function maskedCompletion(json, messages) {
+  let next = 0;
+  const choices = (json?.choices ?? []).map((choice) => {
+    if (!choice?.message) return choice;
+    const masked = messages[next++];
+    const message = { ...choice.message, ...masked };
+    if (choice.message.content === null && masked.content === "") message.content = null;
+    return { ...choice, message };
+  });
+  return { ...json, choices };
+}
+
 async function evaluatePortkey(event) {
   const isInput = event.eventType === "beforeRequestHook";
 
@@ -60,13 +91,24 @@ async function evaluatePortkey(event) {
     return { verdict: true, data: { skipped: "streaming" } };
   }
 
-  const source = isInput ? event.request : event.response;
-  const payload =
-    source?.json && Object.keys(source.json).length > 0
-      ? source.json
-      : isInput
-        ? { input: source?.text ?? "" }
-        : { messages: [{ role: "assistant", content: source?.text ?? "" }] };
+  let payload;
+  if (isInput) {
+    const json = event.request?.json;
+    payload =
+      json && Object.keys(json).length > 0
+        ? json
+        : { input: event.request?.text ?? "" };
+  } else {
+    const messages = completionMessages(event.response?.json);
+    payload =
+      messages.length > 0
+        ? { messages }
+        : {
+            messages: [
+              { role: "assistant", content: event.response?.text ?? "" },
+            ],
+          };
+  }
 
   const response = await fetch(`${process.env.TRUSTGUARD_URL}/v1/evaluate`, {
     method: "POST",
@@ -97,7 +139,7 @@ async function evaluatePortkey(event) {
   }
 
   const result = await response.json();
-  return {
+  const out = {
     verdict: result.status !== "block",
     data: {
       status: result.status,
@@ -105,6 +147,33 @@ async function evaluatePortkey(event) {
       request_id: result.request_id,
     },
   };
+
+  // On a transform, return the masked payload so Portkey forwards it.
+  const masked = result.transformed_payload;
+  if (result.status === "transform" && masked) {
+    if (isInput) {
+      // A text-only request has no JSON body to replace.
+      const body = event.request?.json;
+      if (body && Object.keys(body).length > 0) {
+        out.transformedData = { request: { json: { ...body, ...masked } } };
+      }
+    } else {
+      const carried = (event.response?.json?.choices ?? []).filter((c) => c?.message);
+      if (
+        !Array.isArray(masked.messages) ||
+        masked.messages.length !== carried.length
+      ) {
+        // The mask cannot be applied to every choice: fail closed.
+        out.verdict = false;
+      } else {
+        const json = maskedCompletion(event.response.json, masked.messages);
+        out.transformedData = {
+          response: { json, text: json.choices?.[0]?.message?.content ?? "" },
+        };
+      }
+    }
+  }
+  return out;
 }
 ```
 
@@ -113,13 +182,30 @@ array in front of the policy, so the evaluation is not limited to the newest
 message. See
 [Group the turns of a conversation](#3-group-the-turns-of-a-conversation).
 
+On the output leg the adapter sends every choice, so a completion requested
+with `n > 1` is evaluated as several `assistant` messages in one call, and a
+block on any of them blocks the whole response. Tool calls keep their `id`,
+`function.name`, and JSON-encoded `function.arguments`, so checks that read
+tool-call arguments still see the calls the model selected when it returns no
+text.
+
 Do not point `default.webhook` directly at `/v1/evaluate`. Portkey's hook event
 contains top-level fields that the Evaluate API does not accept, and the
 Evaluate API returns `status` rather than Portkey's required `verdict`.
 
-The sample maps only `block` to `verdict: false`. It allows `allow`, `report`,
-`ask`, `transform`, and `skip`. It does not return `transformedData`, so redaction is not
-supported. Use **Block** rules for enforcement.
+The sample maps `block` to `verdict: false`. It allows `allow`, `report`, `ask`,
+`transform`, and `skip`. On `transform` it returns Portkey `transformedData`
+built from the Evaluate API's `transformed_payload`, so Portkey forwards the
+masked request, or returns the masked completion, in place of the original.
+Portkey honours `transformedData.request` only on `beforeRequestHook` and
+`transformedData.response` only on `afterRequestHook`, and it replaces the whole
+body, so the adapter returns every field of the body, not only the masked ones.
+See Portkey's
+[Bring your own guardrails](https://portkey.ai/docs/product/guardrails/bring-your-own-guardrails).
+If the output mask cannot be applied to every choice of the completion, the
+adapter returns `verdict: false` rather than an unmasked completion. A request
+with no JSON body is not replaced. Streamed responses are not evaluated, so they
+are never masked.
 </Step>
 
 <Step title="Configure the BYOG hooks" titleSize="h2" id="2-configure-the-byog-hooks">
@@ -258,9 +344,10 @@ timeout and in your token budget.
 
 The `afterRequestHook` event carries `request.json` alongside `response.json`, so
 an adapter can send the transcript and the completion together on the output leg
-rather than the completion alone. The sample sends only the completion, which is
-the smaller payload; send both if an Output-phase rule needs to judge the answer
-against the conversation that produced it.
+rather than the completion alone. The sample sends only the completion, as
+`assistant` messages, which is the smaller payload. If an Output-phase rule
+needs to judge the answer against the conversation that produced it, append
+those messages to `request.json.messages` and send both.
 </Step>
 
 <Step title="Configure failure behavior" titleSize="h2" id="4-configure-failure-behavior">
@@ -302,16 +389,18 @@ output also returns 446, but the provider has already processed the request.
 
 | Surface | Monitor | Block | Redact |
 | --- | :--: | :--: | :--: |
-| LLM input | ✅ | ✅ | ❌ |
-| LLM output | ✅ | ✅ | ❌ |
+| LLM input | ✅ | ✅ | ✅ |
+| LLM output | ✅ | ✅ | ✅ (non-streaming) |
 | Tool-level | ⚠️ | ⚠️ | ❌ |
 
-The adapter evaluates Portkey's normalized request or response body. Tool
-definitions and model-selected tool calls are available only when Portkey
-includes them in that body, and a block stops the complete request or response,
-not an individual tool event. The adapter does not apply transformed payloads.
-Portkey does not support blocking output guardrails on streamed responses, so
-use non-streaming responses when output enforcement is required.
+The adapter evaluates Portkey's normalized request body, and the response's
+choices as `assistant` messages. Tool definitions and model-selected tool calls
+are available only when Portkey includes them in those bodies; the adapter
+keeps a choice's `tool_calls` on its message. A block stops the complete
+request or response, not an individual tool event. On a transform, the adapter returns the
+masked payload as `transformedData`. Portkey does not support blocking output guardrails on
+streamed responses, so use non-streaming responses when output enforcement is
+required.
 
 Have the adapter skip its TrustGuard call on the response leg of a streamed
 request, using `event.request.isStreamingRequest` or
@@ -329,7 +418,7 @@ latency budget.
 | Portkey hook | TrustGuard call | Enforcement |
 | --- | --- | --- |
 | `before_request_hooks` | `direction: input`; `payload` is `request.json`, with `request.text` as a fallback | `verdict: false` with `deny: true` returns 446 before the provider call |
-| `after_request_hooks`, non-streaming | `direction: output`; `payload` is `response.json`, with `response.text` as an `assistant` message as a fallback | `verdict: false` with `deny: true` returns 446 instead of the completion |
+| `after_request_hooks`, non-streaming | `direction: output`; `payload.messages` holds one `assistant` message per `response.json.choices[]`, with its `content` and `tool_calls`, and `response.text` as an `assistant` message as a fallback | `verdict: false` with `deny: true` returns 446 instead of the completion |
 | `after_request_hooks`, streaming | No blocking output evaluation | Not enforced |
 
 ### Configuration
@@ -367,12 +456,13 @@ authentication layer validates or replaces it.
 | Symptom | Cause |
 |---|---|
 | `400` from `/v1/evaluate` | The adapter forwarded Portkey's hook event unchanged. Build the Evaluate API body shown in step 1 |
+| Output evaluations return `400` while input evaluations work | The adapter forwarded `response.json` unchanged. A chat completion's `choices` is not an Evaluate API payload; send each choice as an `assistant` message in `payload.messages`, as in step 1 |
 | A blocking prompt returns `200` | The policy is in Observe, `deny` is false, `async` is true, or the adapter did not map `status: block` to `verdict: false` |
 | Portkey returns `446` for every request | The webhook is timing out or returning an error while `failOnError` and `deny` are true. Check adapter logs, egress, and the collector key |
 | Requests continue during a TrustGuard outage | `failOnError` is false, or the adapter returns `verdict: true` when its TrustGuard call fails |
 | No events in **Activity** | No policy is assigned to the collector, the adapter cannot reach `{TRUSTGUARD_BASE_URL}`, or it is using the wrong collector key |
 | Input rules work but output rules do not | The after-request hook is missing, the adapter still sends `direction: input`, or the response is streamed |
-| A masking policy records but does not redact | Expected. The adapter does not return Portkey `transformedData`; use a **Block** rule |
+| A masking policy records but does not redact | The adapter does not return Portkey `transformedData` on `status: transform`, returns only part of the body, or the response is streamed (streams are not evaluated) |
 | Events have no application or do not group by conversation | The metadata is missing, uses different field names, or the adapter does not map it to `consumer_id` and `session_id` |
 | The caller sends `session_id` but a different value arrives | The `x-portkey-metadata` header is malformed, so it parses to `{}`; or metadata on the workspace or the API key overrides the per-request value |
 | Every conversation shows a single turn | The caller sends no `session_id`, so `/v1/evaluate` synthesizes one per request |

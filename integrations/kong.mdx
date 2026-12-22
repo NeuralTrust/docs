@@ -211,6 +211,7 @@ plugins:
       fail_mode: closed
       mask_request: true
       mask_response: true
+      transform_fallback: block
 ```
 
 Apply it with your usual workflow: `deck gateway sync`, the Admin API, Konnect,
@@ -221,7 +222,8 @@ curl -X POST http://localhost:8001/plugins \
   --data name=neuraltrust-trustguard \
   --data config.api_key='{vault://env/trustguard-api-key}' \
   --data config.trustguard_url={TRUSTGUARD_BASE_URL} \
-  --data config.mask_request=true --data config.mask_response=true
+  --data config.mask_request=true --data config.mask_response=true \
+  --data config.transform_fallback=block
 ```
 
 [`kong.yaml`](https://github.com/NeuralTrust/docs/raw/main/examples/kong/kong.yaml)
@@ -314,8 +316,13 @@ clients.
 | Streamed completions, `stream_policy=allow` | ❌ | ❌ | ❌ |
 | Streamed completions, `stream_policy=buffer` | ✅ | ✅ | ❌ |
 
-Output redaction applies to completions with one text part. When the masked
-values are inside a model's tool-call arguments, `transform_fallback` decides.
+Output redaction rewrites the completion text and the tool-call arguments in
+the provider's shape: OpenAI `function.arguments` (a JSON string), Anthropic
+`tool_use.input`, and Gemini `functionCall.args`. Text is rewritten when the
+completion has one text part. When the masked values cannot be placed (a
+different tool-call count, arguments that are not valid JSON, or several text
+parts changed), `transform_fallback` decides, and by default the response is
+blocked.
 Each evaluated direction adds one round trip to TrustGuard, about 100 ms from
 Europe.
 
@@ -342,7 +349,7 @@ reads `status` from the body:
 |---|---|
 | `allow`, `report`, `skip` | Forwards untouched |
 | `block` | Returns **403** (`block_status`) with `{"error":{"type":"trustguard_block","trace_id":…}}`. For MCP, the body is a JSON-RPC error for the request `id` with HTTP **200** (`mcp_block_status`), because MCP SDKs end the whole session on a `4xx`. On the request path the upstream is never called; on the response path the answer is discarded. Findings are never returned to the caller |
-| `transform` | With `mask_request` or `mask_response` on, forwards `transformed_payload`. That is the same body with only the matched values replaced, such as `[MASKED_EMAIL]`, and it is a valid provider or JSON-RPC body. Otherwise `transform_fallback` forwards or blocks |
+| `transform` | With `mask_request` or `mask_response` on, forwards `transformed_payload`. That is the same body with only the matched values replaced, such as `[MASKED_EMAIL]`, and it is a valid provider or JSON-RPC body. On a response, the masked text and tool-call arguments are written back into the provider response. If the masked values cannot be applied, or masking is off for that direction, `transform_fallback` blocks (default) or forwards the original |
 | `ask` | A gateway cannot ask the user: forwarded, or blocked with `ask_policy: block` |
 
 ### Configuration
@@ -356,9 +363,9 @@ reads `status` from the body:
 | `fail_mode` | `closed` | See [Failure behavior](#failure-behavior) |
 | `evaluate_input` / `evaluate_output` | `true` | Evaluate requests and responses |
 | `protocol` | `auto` | JSON-RPC 2.0 bodies go as `mcp`, others as `llm`. Or force `llm` or `mcp` |
-| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, or tool results, and Indirect Prompt Injection does not run |
-| `mask_request` / `mask_response` | `false` | Apply `transform` verdicts to the request or response |
-| `transform_fallback` | `forward` | `forward` or `block` when a `transform` is not applied |
+| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, or tool results, and Indirect Prompt Injection does not run. Request masking needs `payload_mode=full`: with `minimal` there is no provider body to forward, so a `transform` verdict falls to `transform_fallback` |
+| `mask_request` / `mask_response` | `true` | Apply `transform` verdicts to the request or response, including response tool-call arguments |
+| `transform_fallback` | `block` | `block` or `forward` when a `transform` is not applied. `forward` sends the original, unmasked body |
 | `ask_policy` | `forward` | `forward` or `block` |
 | `stream_policy` | `allow` | For `"stream": true` requests. See [Streaming](#streaming) |
 | `block_status` / `block_message` | `403` / `Request blocked by TrustGuard` | Response to a blocked LLM call |
@@ -410,7 +417,7 @@ and can be blocked or masked.
 | `stream_policy` | Result |
 |---|---|
 | `allow` | The stream reaches the client as it is generated, and the completion is not evaluated. `X-TrustGuard-Output-Status: unevaluated_stream` |
-| `buffer` | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides |
+| `buffer` | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides, and by default that blocks |
 | `reject` | **400** |
 
 Responses that are not streamed are always buffered while the plugin runs on a
@@ -441,7 +448,8 @@ Kong. If the chain from your certificate to the CA has more intermediates than
 | No application in **Activity** | The route has no auth plugin, or `consumer_id_source` is `none` |
 | No **User** in **Activity** | No `jwt` plugin on the route and no `user_id_header` set |
 | Streams arrive in one piece | `stream_policy: buffer`. Use `allow` to stream without evaluating the completion |
-| Masking changed nothing | `mask_request` / `mask_response` is off, `payload_mode` is `minimal`, or the response was streamed |
+| Masking changed nothing | `mask_request` / `mask_response` is set to `false`, `transform_fallback` is `forward`, or the response was streamed with `stream_policy: allow` |
+| A response is blocked after a `transform` verdict | The masked values could not be applied (different tool-call count, invalid tool-call arguments, or several text parts changed), or `payload_mode` is `minimal` and the request has a `transform` verdict, and `transform_fallback` is `block`. The trace in **Activity** shows the verdict |
 | **426** "Please use HTTPS protocol" | The route allows only `https`, the Kong Enterprise 3.14 default |
 
 ## Alternative: Kong AI Custom Guardrail
@@ -478,10 +486,7 @@ plugins:
         body:
           protocol: llm
           direction: "$(trustguard_direction)"
-          payload:
-            messages:
-              - role: "$(trustguard_role)"
-                content: "$(content)"
+          payload: "$(trustguard_payload)"
       response:
         block: "$(check_response.block)"
         block_message: "$(check_response.block_message)"
@@ -490,9 +495,13 @@ plugins:
           return function(conf, content, source)
             return source == "INPUT" and "input" or "output"
           end
-        trustguard_role: |
+        trustguard_payload: |
           return function(conf, content, source)
-            return source == "INPUT" and "user" or "assistant"
+            return {
+              messages = {
+                { role = source == "INPUT" and "user" or "assistant", content = content }
+              }
+            }
           end
         check_response: |
           return function(resp)
@@ -503,7 +512,7 @@ plugins:
           end
 ```
 
-`trustguard_direction` and `trustguard_role` send the completion as an
+`trustguard_direction` and `trustguard_payload` send the completion as an
 `assistant` message with `direction: output`. Never send it as
 `payload.input` or with `direction: input`: Output rules would not run on it.
 With `stop_on_error: true`, the default, an error from TrustGuard stops the
