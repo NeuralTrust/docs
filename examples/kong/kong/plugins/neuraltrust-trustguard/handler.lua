@@ -226,6 +226,7 @@ local function sse_completion(events)
         local d = type(ch) == "table" and ch.delta
         if type(d) == "table" then
           if type(d.content) == "string" then text[#text + 1] = d.content end
+          if type(d.refusal) == "string" then text[#text + 1] = d.refusal end
           if is_array(d.tool_calls) then
             for _, tc in ipairs(d.tool_calls) do
               local acc = acc_for("chat:" .. tostring(tc.index or 0), tc.id)
