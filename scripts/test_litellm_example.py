@@ -105,6 +105,13 @@ class DocumentedGuardrailTests(unittest.IsolatedAsyncioTestCase):
                 await anext(iterator)
             self.assertEqual(error.exception.status_code, 400)
 
+    def test_streaming_defaults_to_incremental_diff(self) -> None:
+        connector: Final = module.TrustGuard(
+            api_base='https://guard.test', api_key='test', guardrail_name='test',
+            event_hook=['pre_call', 'post_call'], default_on=True,
+        )
+        self.assertEqual(connector.streaming_transform_mode, 'incremental_diff')
+
     async def test_tool_arguments_rewritten_in_stream_and_ordinary_response(self) -> None:
         async with httpx.AsyncClient(transport=httpx.MockTransport(transform)) as client:
             connector: Final = guard(client)

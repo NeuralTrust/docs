@@ -18,7 +18,7 @@ not see content added by the handler or model calls made outside the request.
 
 <Warning>
 **Your middleware enforces the verdict.** Return a response when `isBlocked` is
-true, and assign `transformedPayload` back to `req.body` when present. Logging a
+true, and restore `req.body` from `transformedPayload.input` when present. Logging a
 verdict and calling `next()` provides monitoring only.
 </Warning>
 
@@ -72,7 +72,11 @@ app.use(async (req, res, next) => {
     return res.status(403).json({ detail: "Blocked by TrustGuard" });
   }
   if (response.transformedPayload) {
-    req.body = response.transformedPayload;
+    const masked = response.transformedPayload.input;
+    if (typeof masked !== "string") {
+      return res.status(503).json({ detail: "TrustGuard mask could not be applied" });
+    }
+    req.body = JSON.parse(masked);
   }
   next();
 });
@@ -87,10 +91,13 @@ The following lines determine what the middleware evaluates and enforces:
   received, not the prompt your handler will build from it.
 - `if (response.isBlocked)`: without it, the finding is recorded and the request
   reaches the model anyway.
-- `req.body = response.transformedPayload`: a
+- `req.body = JSON.parse(masked)`: a
   [DLP](/trustguard/detectors/data-loss-prevention) rule masks by rewriting the
-  payload. Assign the returned value so the handler receives the rewritten body.
-  `transformedPayload` is absent unless a Transform rule changed the payload.
+  payload. `transformedPayload` carries the key you sent, so `input` holds the
+  masked body as a JSON string. Parse it back so the handler receives the
+  rewritten body with its original fields. `transformedPayload` is absent unless
+  a Transform rule changed the payload. If it arrives without a string `input`,
+  the middleware returns 503 instead of forwarding the unmasked body.
 
 `consumerId` routes the request to a per-application policy and attributes the
 finding to a person in **Activity**; `sessionId` groups the turns of one
@@ -251,7 +258,7 @@ request header.
 | `sessionId` is always empty | `req.cookies` is only populated when a cookie parser runs first; without one the optional chain yields `""` |
 | Output-phase rules never fire | The middleware only sends `direction: "input"`. Add the output call in the handler |
 | Findings appear but nothing is stopped | The policy is in **Observe** mode, or the code logs `isBlocked` without returning a response |
-| A masking policy has no effect | `transformedPayload` is not assigned back to `req.body`, so the handler still reads the original |
+| A masking policy has no effect | `req.body` is not restored from `transformedPayload.input`, so the handler still reads the original |
 | The request hangs on a TrustGuard error | An async middleware that rejects without a `catch`. Decide fail-open or fail-closed explicitly |
 | The SDK fails to load in Next.js | The deployment runtime may not support the SDK. Move the check into a route handler configured to use Node.js |
 | Latency on unrelated endpoints | The middleware is mounted globally. Scope it to the AI routes |
