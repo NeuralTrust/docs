@@ -367,7 +367,7 @@ reads `status` from the body:
 | `mask_request` / `mask_response` | `true` | Apply `transform` verdicts to the request or response, including response tool-call arguments |
 | `transform_fallback` | `block` | `block` or `forward` when a `transform` is not applied. `forward` sends the original, unmasked body |
 | `ask_policy` | `forward` | `forward` or `block` |
-| `stream_policy` | `allow` | For `"stream": true` requests. See [Streaming](#streaming) |
+| `stream_policy` | `buffer` | For `"stream": true` requests. See [Streaming](#streaming) |
 | `block_status` / `block_message` | `403` / `Request blocked by TrustGuard` | Response to a blocked LLM call |
 | `mcp_block_status` | `200` | HTTP status of a blocked MCP call. The body is always a JSON-RPC error |
 | `max_body_bytes` | `9437184` | Larger bodies are not sent, and `fail_mode` applies. TrustGuard rejects bodies over 10 MiB with `413` |
@@ -417,8 +417,17 @@ and can be blocked or masked.
 | `stream_policy` | Result |
 |---|---|
 | `allow` | The stream reaches the client as it is generated, and the completion is not evaluated. `X-TrustGuard-Output-Status: unevaluated_stream` |
-| `buffer` | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides, and by default that blocks |
+| `buffer` (default) | Kong collects the whole stream, evaluates the completion, then sends it in one piece or blocks it with **403**. The client gets it all at the end. A transform cannot be applied to a stream, so `transform_fallback` decides, and by default that blocks |
 | `reject` | **400** |
+
+With `buffer`, the Kong worker holds the whole response in memory until it is
+evaluated, so memory per stream equals the response size (`max_body_bytes` is
+checked after the read), and time to first byte is the full generation plus one
+evaluate call. The plugin reads streamed OpenAI Chat, OpenAI Responses,
+Anthropic Messages and Gemini completions, text and tool calls. A stream in
+none of these shapes is handled by `fail_mode`: **503** when `closed`, forwarded with
+`X-TrustGuard-Failure: unparsed_stream` when `open`. A stream in one of these shapes with no
+text and no tool call is forwarded without an evaluate call.
 
 Responses that are not streamed are always buffered while the plugin runs on a
 route with `evaluate_output: true`.
@@ -447,7 +456,7 @@ Kong. If the chain from your certificate to the CA has more intermediates than
 | A gate never fires | It is not saved, or its attribute does not match. MCP **Tool name** is `params.name` exactly as sent: case-sensitive, with no prefix stripped |
 | No application in **Activity** | The route has no auth plugin, or `consumer_id_source` is `none` |
 | No **User** in **Activity** | No `jwt` plugin on the route and no `user_id_header` set |
-| Streams arrive in one piece | `stream_policy: buffer`. Use `allow` to stream without evaluating the completion |
+| Streams arrive in one piece | `stream_policy: buffer`, the default. Use `allow` to stream without evaluating the completion |
 | Masking changed nothing | `mask_request` / `mask_response` is set to `false`, `transform_fallback` is `forward`, or the response was streamed with `stream_policy: allow` |
 | A response is blocked after a `transform` verdict | The masked values could not be applied (different tool-call count, invalid tool-call arguments, or several text parts changed), or `payload_mode` is `minimal` and the request has a `transform` verdict, and `transform_fallback` is `block`. The trace in **Activity** shows the verdict |
 | **426** "Please use HTTPS protocol" | The route allows only `https`, the Kong Enterprise 3.14 default |
