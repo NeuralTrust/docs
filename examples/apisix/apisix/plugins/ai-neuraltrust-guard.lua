@@ -172,6 +172,16 @@ local function provider_body_has_content(body)
     if type(body.tools) == "table" and #body.tools > 0 then
         return true
     end
+    -- OpenAI Responses: `input` is a string or a list of items.
+    if type(body.input) == "string" and body.input ~= "" then
+        return true
+    end
+    if type(body.input) == "table" and #body.input > 0 then
+        return true
+    end
+    if type(body.instructions) == "string" and body.instructions ~= "" then
+        return true
+    end
     return false
 end
 
@@ -206,8 +216,15 @@ end
 -- request `payload` (messages, model, tools, stream, ...), with matched
 -- values replaced by tokens such as [MASKED_CC], [MASKED_IBAN],
 -- [MASKED_EMAIL]. A {input: "..."} payload is returned as {input: "..."}.
-local function usable_input_transform(tp)
-    return type(tp) == "table" and type(tp.messages) == "table"
+local function usable_input_transform(tp, body)
+    if type(tp) ~= "table" then
+        return false
+    end
+    -- OpenAI Responses body: require the same {input: ...} shape back.
+    if body.input ~= nil and type(body.messages) ~= "table" then
+        return type(tp.input) == "string" or type(tp.input) == "table"
+    end
+    return type(tp.messages) == "table"
 end
 
 
@@ -251,7 +268,7 @@ end
 
 
 local function apply_request_transform(body, tp)
-    if not usable_input_transform(tp) then
+    if not usable_input_transform(tp, body) then
         return nil, "transformed_payload is missing messages"
     end
     local encoded, err = core.json.encode(merge_transform(body, tp))
