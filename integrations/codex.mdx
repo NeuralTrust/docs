@@ -109,8 +109,7 @@ An MDM deployment consists of four components:
 {
   "data_url": "https://<your-trustguard-host>",
   "api_key": "tgk_…",
-  "fail_mode": "closed",
-  "transform_action": "deny"
+  "fail_mode": "closed"
 }
 ```
 
@@ -276,7 +275,7 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command"
 | --- | :--: | :--: | :--: |
 | LLM input | ✅ | ✅ | ❌ |
 | LLM output | ➖ | ➖ | ➖ |
-| Tool call | ✅ | ✅ | ❌ |
+| Tool call | ✅ | ✅ | ⚠️ |
 | Tool result | ✅ | ✅ | ❌ |
 
 TrustGuard can evaluate Codex prompts, commands, and tool calls from a local
@@ -291,15 +290,12 @@ verdict depends on the event:
 | `PreToolUse` | No permission decision is emitted. The tool call proceeds with the same context string |
 | `PostToolUse` | Dropped entirely: empty `{}`, no decision, no context, no message |
 
-Use a **Block** gate wherever you need a stop. The one exception is an `ask`
-derived from a `transform` (DLP) status under the default
-`transform_action: "ask"`. That verdict reaches `PostToolUse` as
-`decision: "block"`; its reason includes the sensitive-data message and
-untrusted-content guidance.
+Use a **Block** gate wherever you need a stop.
 
 **Limits.** The hooks require the bootstrap scripts on disk; the configuration
-file alone is not sufficient. This collector does not support redaction. Set
-`transform_action: "deny"` so a masking policy blocks rather than warns.
+file alone is not sufficient. A masked prompt or shell command is blocked;
+`apply_patch` and MCP tool calls run with the masked input. A tool result is
+not replaced.
 
 A `PostToolUse` block cannot undo a tool call that already ran. The plugin returns
 `decision: "block"` with a reason, mirrors that reason in `additionalContext`, and
@@ -336,7 +332,7 @@ managed file includes `api_key`:
 - **Locked:** `api_key`, `data_url`, `fail_mode`. A user file and environment
   variables cannot replace them.
 - **User-overridable settings** may still be loaded from
-  `~/.trustguard/codex.json`: `timeout_ms`, `transform_action`, `events`,
+  `~/.trustguard/codex.json`: `timeout_ms`, `events`,
   `consumer_id`.
 
 Without a managed file, all configuration is loaded from
@@ -424,7 +420,6 @@ Gate on `source.application` and/or `tool.name` / `tool.command`.
 | Symptom | Cause |
 |---|---|
 | An `ask` gate did not stop anything | Expected. Codex has no Ask dialog. See [Coverage](#coverage) and use a **Block** gate |
-| A masking policy only warns | `transform` maps to `ask` by default. Set `transform_action: "deny"` to block instead. This collector cannot redact |
 | No events in **Activity** | The hook bootstraps are not on disk, no policy is assigned to the collector, or the managed `codex.json` is missing or has the wrong `data_url` |
 | Hooks listed but never fire | `~/.codex/hooks.json` points to relative paths. Codex runs hooks from the session cwd, so the paths must be absolute |
 | A developer turned the hooks off | `allow_managed_hooks_only = true` is missing from `requirements.toml` |
