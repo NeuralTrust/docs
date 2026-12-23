@@ -23,8 +23,7 @@ TrustGuard lifecycle hooks evaluate local prompts and actions.
 Install TrustGuard from the
 [trustguard-codex-plugin](https://github.com/NeuralTrust/trustguard-codex-plugin)
 repository, either from a checkout or through MDM. Configure TrustGate separately
-in Codex's `config.toml`. Codex does not support importing plugins from GitHub
-through a marketplace.
+in Codex's `config.toml`.
 
 <span id="choose-your-setup"></span>
 
@@ -90,7 +89,15 @@ Then write the key config to `~/.trustguard/codex.json` and `chmod 600` it:
 }
 ```
 
-In Codex run `/hooks`, trust the TrustGuard definitions, and send a test prompt.
+Codex runs hooks only after you trust them, and asks again when their definition
+changes:
+
+| Codex surface | Where to trust them |
+| --- | --- |
+| **Codex CLI** | Run `/hooks` and trust the TrustGuard definitions |
+| **ChatGPT desktop app** | **Settings → Hooks**, open the entry marked for review, then **Trust all** |
+
+Then send a test prompt and check that it appears in **Activity**.
 
 ### Deploy under MDM (enterprise)
 
@@ -123,9 +130,11 @@ An MDM deployment consists of four components:
 the managed directory:
 
 ```toml
+# Top-level key: keep it above the first [table].
+allow_managed_hooks_only = true
+
 [features]
 hooks = true
-allow_managed_hooks_only = true
 
 [hooks]
 managed_dir = "/Library/Application Support/TrustGuard/codex-hooks"
@@ -134,15 +143,30 @@ windows_managed_dir = 'C:\ProgramData\TrustGuard\codex-hooks'
 [[hooks.UserPromptSubmit]]
 [[hooks.UserPromptSubmit.hooks]]
 type = "command"
-command = '/Library/Application Support/TrustGuard/codex-hooks/trustguard-hook.sh'
+command = '"/Library/Application Support/TrustGuard/codex-hooks/trustguard-hook.sh"'
+command_windows = 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:\ProgramData\TrustGuard\codex-hooks\trustguard-hook.ps1"'
 timeout = 30
+onFailure = "block"
 statusMessage = "TrustGuard evaluating prompt"
 
-# Same command for PreToolUse and PostToolUse: see enterprise-requirements.toml
+# Repeat this block for PreToolUse and PostToolUse.
+# SessionStart uses it too, without onFailure.
 ```
 
+- **Quotes around the path.** Codex runs `command` in a shell, so a path with
+  spaces needs its own quotes inside the value.
+- **Executable script.** On macOS and Linux, install `trustguard-hook.sh` with
+  mode `755`.
+- **`onFailure = "block"`.** Stops the prompt or tool call when the hook itself does
+  not finish: missing script, timeout, or invalid answer. A broken deployment of
+  the script therefore stops developers until IT fixes it; remove the line if they
+  must keep working. It needs Codex 0.173.0 or later. `fail_mode` still decides what
+  happens when TrustGuard is unreachable.
+
 With `allow_managed_hooks_only = true`, developers cannot switch managed hooks
-off from `/hooks`. The full file is
+off from `/hooks`. Managed hooks need no trust step. Use this deployment for teams
+on the ChatGPT desktop app, so the same hooks apply to every Codex thread. The full
+file is
 [`docs/enterprise-requirements.toml`](https://github.com/NeuralTrust/trustguard-codex-plugin/blob/main/docs/enterprise-requirements.toml)
 in the plugin repo; exact keys vary by Codex version, so confirm against
 [Codex hooks docs](https://developers.openai.com/codex/hooks).
@@ -247,8 +271,9 @@ the others.
 
 **Hooks.**
 
-1. In Codex, run `/hooks` and confirm the TrustGuard hooks are listed. Under an
-   enterprise policy, also confirm they are marked **managed**.
+1. In Codex, run `/hooks` (in the ChatGPT desktop app, open **Settings → Hooks**) and
+   confirm the TrustGuard hooks are listed. Under an enterprise policy, also confirm
+   they are marked **managed**.
 2. Send a test prompt.
 3. Confirm the event in TrustGuard **Activity**. `consumer_id` is typically
    `codex:<user>`, or `codex:<email>` when the payload includes email.
@@ -407,6 +432,8 @@ Limiter](/trustgate/policies/per-tool-rate-limiter) policy.
 - `attributes.collector.type = "ide"`
 - `attributes.source.application = "codex-plugin"`
 - `attributes.codex.event`, cwd, model, and turn
+- `attributes.model.name` and `attributes.model.provider`. The provider is `openai` for OpenAI model names, so a control limited to a model such
+  as `openai/gpt-5.4` applies to Codex
 - `consumer_id` prefixed `codex:`, using the email from the payload when present,
   otherwise the configured value or an OS fallback
 
@@ -420,9 +447,11 @@ Gate on `source.application` and/or `tool.name` / `tool.command`.
 | Symptom | Cause |
 |---|---|
 | An `ask` gate did not stop anything | Expected. Codex has no Ask dialog. See [Coverage](#coverage) and use a **Block** gate |
+| Every prompt is blocked with "hook failed" | `onFailure = "block"` is set and the hook did not finish. Check that the script is at the path in `requirements.toml` and is executable |
+| No events in **Activity** from the ChatGPT desktop app | The hooks are waiting for review. Open **Settings → Hooks** and select **Trust all** |
 | No events in **Activity** | The hook bootstraps are not on disk, no policy is assigned to the collector, or the managed `codex.json` is missing or has the wrong `data_url` |
 | Hooks listed but never fire | `~/.codex/hooks.json` points to relative paths. Codex runs hooks from the session cwd, so the paths must be absolute |
-| A developer turned the hooks off | `allow_managed_hooks_only = true` is missing from `requirements.toml` |
+| A developer turned the hooks off | `allow_managed_hooks_only = true` is missing from `requirements.toml`, or is not a top-level key |
 | Config parse error | `command` and `url` in the same table, or `mcpServers` instead of `mcp_servers` |
 | Server initializes, no tools | Application has no bound registries, tool restrictions exclude everything, or the upstream connect link was never authorized |
 | `401` after login | Revoked `ag_…` key, wrong plane URL, or `X-AG-Gateway-Slug` missing on Hybrid |
