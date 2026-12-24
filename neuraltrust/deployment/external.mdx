@@ -37,7 +37,7 @@ availability.
 
 - [ ] **The variant**: hosted inference plane or air-gapped
 - [ ] **The firewall key** from NeuralTrust, for the region you want scoring in — hosted variant only; ask before you start
-- [ ] **A cluster** with an ingress controller and Helm 3.8+, sized per [Prerequisites](#prerequisites)
+- [ ] **A cluster** with an ingress controller and Helm 3.10+, sized per [Prerequisites](#prerequisites)
 - [ ] **The console hostname**, decided before install — see [Decide the console hostname first](#decide-the-console-hostname-first)
 - [ ] **PostgreSQL, Redis and ClickHouse** — see [Datastores](#datastores)
 - [ ] **The registry key**, or a mirror of the images for an air-gapped cluster
@@ -135,7 +135,7 @@ Telemetry → Logs.
 
 ## Prerequisites
 
-- A Kubernetes cluster with an ingress controller, and Helm 3.8+
+- A Kubernetes 1.23 or later cluster with an ingress controller, and Helm 3.10+
 - **3** nodes of 8 vCPU / 16 GiB with the NeuralTrust-hosted Firewall, or **4** of
   8 vCPU / 32 GiB with the Firewall in your cluster — the console and analytics
   stack on top of the data path — as the minimum of an autoscaled node pool;
@@ -169,17 +169,20 @@ IdP rather than copying what the screen displays.
 
 ## Network
 
-Self-hosted's only outbound connection to NeuralTrust is the hosted Firewall:
-`firewall.neuraltrust.ai` (EU) or `firewall.us.neuraltrust.ai` (US) on 443, or
-the same host over Google Cloud Private Service Connect. With the Firewall in
-your cluster (`global.firewall.deploy: true`) a self-hosted install needs no outbound
-connectivity to NeuralTrust at all. There is no inbound source IP to admit.
+By default, Self-hosted's only outbound connection to NeuralTrust is the hosted
+Firewall: `firewall.neuraltrust.ai` (EU) or `firewall.us.neuraltrust.ai` (US) on
+443, or the same host over Google Cloud Private Service Connect. With the
+Firewall in your cluster (`global.firewall.deploy: true`) a self-hosted install
+needs no outbound connectivity to NeuralTrust at all. The one other connection
+is opt-in: [support telemetry](/neuraltrust/deployment/support-telemetry), if
+you turn it on. There is no inbound source IP to admit.
 
 What you do need reachable:
 
 | From the cluster to | Port | For |
 | --- | --- | --- |
 | `firewall.neuraltrust.ai` or `firewall.us.neuraltrust.ai` | 443 | The NeuralTrust-hosted Firewall, unless it runs in your cluster |
+| `databridge.neuraltrust.ai` and `telemetry.neuraltrust.ai`, or their `.us.` hosts | 443 | [Support telemetry](/neuraltrust/deployment/support-telemetry), only if you turn it on |
 | Your container registry, or your mirror | 443 | Image pull |
 | Your LLM upstreams | 443 | The proxied model call |
 | Your PostgreSQL and Redis | 5432 / 6379 | All planes |
@@ -487,9 +490,6 @@ global:
   superadmin:
     existingSecret:
       name: "onprem-superadmin"
-  observability:
-    hostedExport:
-      enabled: false              # no outbound telemetry to NeuralTrust
 
 trustguard:
   firewall:
@@ -610,18 +610,14 @@ rehearsed restore.
 
 ## Telemetry
 
-Product telemetry stays in your in-cluster ClickHouse. To run with **no**
-outbound NeuralTrust telemetry — the air-gapped default — disable hosted export:
+Product telemetry stays in your in-cluster ClickHouse; NeuralTrust receives none
+of it, and there is nothing to turn off.
 
-```yaml
-global:
-  observability:
-    hostedExport:
-      enabled: false
-```
-
-Disabling hosted export does not disable the in-cluster ClickStack pipeline; it
-only stops optional egress to NeuralTrust.
+The only telemetry a self-hosted install can send to NeuralTrust is
+[support telemetry](/neuraltrust/deployment/support-telemetry): a fixed list of
+TrustGate and TrustGuard health metrics, off by default. Turn it on so
+NeuralTrust support sees outages, error spikes and slow evaluations as they
+happen. That page lists exactly what is sent and the two hosts it needs.
 
 TrustGuard exports its own health traces and metrics (evaluation latency and
 errors) to your in-cluster collector by default. TrustGate does the same for
