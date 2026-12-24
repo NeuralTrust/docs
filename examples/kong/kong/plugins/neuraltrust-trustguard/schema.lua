@@ -61,7 +61,7 @@ return {
               description = "consumer: the authenticated Kong consumer (username, else custom_id, else id)." } },
           { consumer_id_header = { type = "string", default = "X-Consumer-Username" } },
           { session_id_header = { type = "string", default = "X-Session-Id",
-              description = "Conversation id header. When absent, the Kong request id is used (one session per call)." } },
+              description = "Conversation id header. When absent, no session_id is sent." } },
           { user_id_header = { type = "string",
               description = "Header with the end-user id set by a trusted auth plugin (e.g. openid-connect "
                 .. "upstream_headers_claims). Sent as attributes.user.id." } },

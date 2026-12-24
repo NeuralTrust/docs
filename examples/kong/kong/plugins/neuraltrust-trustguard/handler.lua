@@ -414,7 +414,7 @@ local function build_request(conf, direction, protocol, payload, model)
     local route = kong.router.get_route()
     local service = kong.router.get_service()
     ctx.identity = {
-      session_id = header(conf.session_id_header) or kong.request.get_header("X-Request-Id") or ngx.var.request_id,
+      session_id = header(conf.session_id_header),
       consumer_id = consumer_id(conf),
       user = user_attrs(conf),
       application = (route and route.name) or (service and service.name) or "kong",
