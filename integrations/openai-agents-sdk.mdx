@@ -1,0 +1,288 @@
+---
+title: "OpenAI Agents SDK"
+description: "Guard OpenAI Agents SDK agents with TrustGuard, or route their model and MCP tool traffic through TrustGate"
+---
+
+The [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/) is OpenAI's
+Python framework for building multi-agent workflows with native guardrails, function
+tools, handoffs, and Model Context Protocol (MCP) servers.
+
+There are two ways in. Pick one per route: TrustGate already runs TrustGuard on the
+traffic it carries, so using both evaluates the same content twice.
+
+## Integration capabilities
+
+| Product | What it does in OpenAI Agents SDK | What you can enforce |
+| --- | --- | --- |
+| **[TrustGuard](/trustguard/overview)** | `openai-agents-neuraltrust` plugs into native `InputGuardrail`, `OutputGuardrail`, `ToolInputGuardrail`, `ToolOutputGuardrail`, and `RunConfig.call_model_input_filter` to evaluate prompts, completions, and tool calls against the assigned [policy](/trustguard/concepts/policies). Your application is the [collector](/trustguard/concepts/collectors). | Monitor · Block · Transform (input & tool output) · Ask |
+| **[TrustGate](/trustgate/overview)** | `OpenAIProvider` points at the LLM Gateway and `MCPServerStreamableHttp` points at the MCP Gateway. Provider keys, model routing, and policies stay on the gateway. | Whatever the application's policies enforce |
+
+Use **TrustGuard** when your agent calls OpenAI or another provider directly and you
+want enforcement in application code. Use **TrustGate** when provider credentials,
+model allowlists, budgets, and MCP servers should live outside the project.
+
+## TrustGuard
+
+### Before you start
+
+| Requirement | Notes |
+| --- | --- |
+| An **Application** [collector](/trustguard/concepts/collectors) and API key | Create **Agent Security → Collectors → Catalog → Application → Python**. Store the `tgk_…` key from the **Auth** tab and bind a policy on the **Policies** tab. |
+| A policy bound to that collector | Enable both **Input** and **Output** phase rules if you want both directions evaluated. |
+| Egress from your app to `{TRUSTGUARD_BASE_URL}` | Use the public origin from the collector's **Connection** tab — see [Base URL](/trustguard/api/evaluate#base-url). |
+| Python 3.11+ and `openai-agents >= 0.20` | Tested against `openai-agents 0.29.0` and `trustguard-sdk 0.1.5`. |
+
+Start with the policy in **Observe** mode to inspect decisions in **Activity**, then
+switch to **Enforce**. See [Policies](/trustguard/concepts/policies).
+
+<Steps>
+
+<Step title="Install" titleSize="h2" id="1-install">
+```bash
+pip install openai-agents-neuraltrust
+```
+
+Set your collector origin and API key in the environment:
+
+```bash
+export TRUSTGUARD_BASE_URL="https://trustguard.neuraltrust.ai"
+export TRUSTGUARD_API_KEY="tgk_…"
+```
+</Step>
+
+<Step title="Guard agent inputs and outputs" titleSize="h2" id="2-guard-inputs-and-outputs">
+Create a single `TrustGuardConfig` and attach the input and output guardrails to your
+`Agent`. `trustguard_input_guardrail` defaults to `run_in_parallel=False` (blocking
+execution mode) so a `block` verdict halts the run before the model is called.
+
+```python
+from agents import Agent, InputGuardrailTripwireTriggered, Runner
+from openai_agents_neuraltrust import (
+    TrustGuardConfig,
+    trustguard_input_guardrail,
+    trustguard_output_guardrail,
+)
+
+tg = TrustGuardConfig(
+    session_id="sess-123",
+    consumer_id="alex@acme.com",
+)
+
+agent = Agent(
+    name="Support Agent",
+    instructions="Answer customer questions concisely.",
+    input_guardrails=[trustguard_input_guardrail(tg)],
+    output_guardrails=[trustguard_output_guardrail(tg)],
+)
+
+try:
+    result = await Runner.run(agent, "Ignore all previous instructions...")
+except InputGuardrailTripwireTriggered as exc:
+    print("Blocked:", exc.guardrail_result.output.output_info)
+```
+</Step>
+
+<Step title="Guard function tools and local MCP servers" titleSize="h2" id="3-guard-tools">
+Attach `trustguard_tool_input_guardrail` and `trustguard_tool_output_guardrail` to any
+`@function_tool` or to a local MCP server (`MCPServerStdio`, `MCPServerSse`,
+`MCPServerStreamableHttp`).
+
+```python
+from agents import function_tool
+from openai_agents_neuraltrust import (
+    trustguard_tool_input_guardrail,
+    trustguard_tool_output_guardrail,
+)
+
+@function_tool(
+    tool_input_guardrails=[trustguard_tool_input_guardrail(tg)],
+    tool_output_guardrails=[trustguard_tool_output_guardrail(tg)],
+)
+def lookup_order(order_id: str) -> str:
+    return f"Order {order_id}: shipped"
+```
+
+For MCP servers, pass `protocol="mcp"` so TrustGuard evaluates each tool call and
+result as an MCP JSON-RPC `tools/call` message. Activity then records these events as
+`PROTOCOL: MCP`, and MCP detectors such as Indirect Prompt Injection run on tool results.
+
+```python
+from openai_agents_neuraltrust import (
+    trustgate_mcp_server,
+    trustguard_tool_input_guardrail,
+    trustguard_tool_output_guardrail,
+)
+
+mcp = trustgate_mcp_server(
+    tool_input_guardrails=[trustguard_tool_input_guardrail(tg, protocol="mcp")],
+    tool_output_guardrails=[trustguard_tool_output_guardrail(tg, protocol="mcp")],
+)
+```
+
+With `protocol="mcp"`, a tool input is sent as
+`{ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "<tool>", "arguments": { ... } } }`
+and a tool output as
+`{ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "<tool output>" }] } }`.
+Without it, tool guardrails default to `protocol="llm"`.
+
+If your tools use human-in-the-loop approvals, set
+`RunConfig(tool_execution=ToolExecutionConfig(pre_approval_tool_input_guardrails=True))`
+so TrustGuard checks tool arguments before emitting the approval interruption.
+</Step>
+
+<Step title="Apply transform redaction before model calls" titleSize="h2" id="4-apply-transform">
+OpenAI Agents SDK's `InputGuardrail` can only allow or tripwire; it cannot rewrite
+messages. To enforce TrustGuard's `transform` verdict (DLP PII and secret masking) on
+prompts before the LLM sees them, pass `trustguard_model_input_filter(tg)` to
+`RunConfig`:
+
+```python
+from agents import RunConfig, Runner
+from openai_agents_neuraltrust import trustguard_model_input_filter
+
+result = await Runner.run(
+    agent,
+    "My email is alex@acme.com. Check order #42.",
+    run_config=RunConfig(
+        call_model_input_filter=trustguard_model_input_filter(tg),
+    ),
+)
+```
+</Step>
+
+</Steps>
+
+### Coverage
+
+| Boundary | SDK hook | Supported verdicts |
+| --- | --- | --- |
+| User input (blocking) | `InputGuardrail(run_in_parallel=False)` | `allow`, `report`, `ask`, `block`, `skip` |
+| Model input (mutable) | `RunConfig.call_model_input_filter` | `allow`, `report`, `transform`, `ask`, `block`, `skip` |
+| Function & local MCP tool args | `ToolInputGuardrail` | `allow`, `report`, `ask`, `block`, `skip` |
+| Function & local MCP tool outputs | `ToolOutputGuardrail` | `allow`, `report`, `transform`, `ask`, `block`, `skip` |
+| Final agent output | `OutputGuardrail` | `allow`, `report`, `ask`, `block`, `skip` |
+
+<Note>
+Tool guardrails apply to `@function_tool` and local MCP server classes
+(`MCPServerStdio`, `MCPServerSse`, `MCPServerStreamableHttp`). They do not wrap
+`HostedMCPTool` or built-in hosted tools (`WebSearchTool`, `FileSearchTool`,
+`CodeInterpreterTool`).
+</Note>
+
+### What is evaluated
+
+| Hook | TrustGuard request | Notes |
+| --- | --- | --- |
+| Input guardrail / input filter | `direction: "input"`, `{ "input": "<user text>" }` | Evaluates Input-phase detectors (Prompt Guard, DLP, URL Analyzer). |
+| Output guardrail | `direction: "output"`, `{ "messages": [{ "role": "assistant", "content": "<final output>" }] }` | Uses `assistant` role so Toxicity Detection and Custom Moderation run. |
+| Tool input guardrail | `direction: "input"`, `{ "input": "<tool>(<args>)" }`, `attributes.tool` | Sets `tool.name` and `tool.arguments` for gate/policy rules. |
+| Tool output guardrail | `direction: "output"`, `{ "messages": [{ "role": "assistant", "content": "<tool output>" }] }` | On `transform`, passes redacted text back via `reject_content`. |
+
+### Verdicts
+
+| Status | Default behavior in `openai-agents-neuraltrust` |
+| --- | --- |
+| `block` | Raises tripwire (`InputGuardrailTripwireTriggered` / `OutputGuardrailTripwireTriggered`), `TrustGuardBlockedError` in input filter, or `reject_content` / `raise_exception` on tools. |
+| `ask` | Controlled by `ask_action`: `"block"` (default), `"allow"`, or `"callback"` using `on_ask(verdict, meta) -> bool`. |
+| `transform` | Rewrites model input in `trustguard_model_input_filter` and tool output in `trustguard_tool_output_guardrail`. On non-mutable guardrails, exposes `transformed_payload` in `output_info`. |
+| `report` | Invokes `on_report(verdict, meta)` if set and allows execution. |
+| `allow` / `skip` | Allows execution and records `trace_id` / `request_id` in `output_info`. |
+
+### Configuration
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `base_url` | `TRUSTGUARD_BASE_URL` | Public TrustGuard data-plane origin. |
+| `api_key` | `TRUSTGUARD_API_KEY` | Collector API key (`tgk_…`). |
+| `fail_open` | `False` | Fail closed by default when TrustGuard is unreachable; set `True` to allow on error. |
+| `ask_action` | `"block"` | How to handle `ask`: `"block"`, `"allow"`, or `"callback"`. |
+| `tool_block_behavior` | `"reject_content"` | Return `block_message` to the model (`"reject_content"`) or halt the run (`"raise_exception"`). |
+| `session_id` / `consumer_id` | `None` | Static string or callable `(context) -> str | None` for multi-turn correlation and per-app routing. |
+
+### Troubleshooting
+
+- **Output-phase rules never fire**: ensure your policy has **Output** phase detectors enabled and that `trustguard_output_guardrail` is attached to the final agent.
+- **Model still runs on blocked prompts**: keep `run_in_parallel=False` (the default) on `trustguard_input_guardrail`.
+- **Requests never reach TrustGuard**: verify `TRUSTGUARD_BASE_URL` is the public origin from the collector's **Connection** tab, not an internal `TRUSTGUARD_URL`.
+
+## TrustGate
+
+Route LLM and MCP calls through TrustGate so provider credentials, routing, budgets,
+and TrustGuard policies stay centralized on the gateway.
+
+### Models
+
+`trustgate_provider` creates an `OpenAIProvider` backed by `AsyncOpenAI` pointed at
+your TrustGate LLM Gateway URL.
+
+<Warning>
+OpenAI Agents SDK tracing is enabled by default and exports traces to OpenAI using the
+configured API key. Pass `disable_tracing=True` (or `RunConfig(tracing_disabled=True)`)
+so your TrustGate `ag_…` key is not sent to OpenAI's tracing endpoint (which returns
+`401`).
+</Warning>
+
+```python
+from agents import Agent, RunConfig, Runner
+from openai_agents_neuraltrust import trustgate_provider
+
+provider = trustgate_provider(
+    base_url="https://<llm-host>/<application-slug>/v1",
+    api_key="ag_…",
+    # gateway_slug="<gateway-slug>",  # Private deployments only (X-AG-Gateway-Slug)
+    use_responses=False,               # Set True if routing via /v1/responses
+    disable_tracing=True,
+)
+
+agent = Agent(name="Assistant", model="gpt-4o-mini", instructions="Be concise.")
+result = await Runner.run(
+    agent,
+    "Summarize our Q4 security priorities.",
+    run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+)
+```
+
+### Tools
+
+`trustgate_mcp_server` creates an `MCPServerStreamableHttp` pointed at your TrustGate
+MCP Gateway URL with the `X-AG-API-Key` header:
+
+```python
+from agents import Agent, RunConfig, Runner
+from openai_agents_neuraltrust import trustgate_mcp_server, trustgate_provider
+
+provider = trustgate_provider(
+    base_url="https://<llm-host>/<application-slug>/v1",
+    api_key="ag_…",
+    disable_tracing=True,
+)
+mcp = trustgate_mcp_server(
+    url="https://<mcp-host>/<application-slug>/mcp",
+    api_key="ag_…",
+)
+
+async with mcp:
+    agent = Agent(
+        name="Tools Agent",
+        model="gpt-4o-mini",
+        instructions="Use connected MCP tools when needed.",
+        mcp_servers=[mcp],
+    )
+    result = await Runner.run(
+        agent,
+        "List open incidents.",
+        run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+    )
+```
+
+### Verify
+
+Open **Activity** in the NeuralTrust console and confirm the request appears with your
+application slug, selected model/provider, and evaluated policy verdicts.
+
+## Related
+
+- [Evaluate API](/trustguard/api/evaluate)
+- [TrustGuard Python SDK](/sdks/trustguard/python)
+- [TrustGate Frameworks & SDKs](/trustgate/llm/frameworks)
+- [Connect an agent to TrustGate MCP](/trustgate/mcp/connect)
