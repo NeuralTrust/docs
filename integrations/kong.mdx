@@ -330,7 +330,7 @@ Europe.
 
 | Where | TrustGuard | What you can stop |
 | --- | --- | --- |
-| Request, model call | `protocol: llm`, `direction: input`; the provider body unchanged (OpenAI Chat or Responses, Anthropic, Gemini, Cohere) | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); injected tool results and tool definitions ([Indirect Prompt Injection](/trustguard/detectors/agent-mcp-security)); PII and secrets ([DLP](/trustguard/detectors/data-loss-prevention)) |
+| Request, model call | `protocol: llm`, `direction: input`; the provider body (OpenAI Chat or Responses, Anthropic, Gemini, Cohere), with its [files](#files) listed in `attachments` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); injected tool results and tool definitions ([Indirect Prompt Injection](/trustguard/detectors/agent-mcp-security)); PII and secrets ([DLP](/trustguard/detectors/data-loss-prevention)); the same content inside files ([Document Analyzer](/trustguard/detectors/content-security#document-analyzer)) |
 | Response, model call | `direction: output`; the completion as `{"messages":[{"role":"assistant","content":"…","tool_calls":[…]}]}`. A raw provider response is rejected with `400`, so the plugin extracts the completion | Toxic output, Custom Moderation topics, leaking PII |
 | Request, MCP | `protocol: mcp`; the JSON-RPC message, such as `tools/call` | Gated tools, PII in arguments |
 | Response, MCP | `protocol: mcp`; the JSON-RPC result, such as `tools/list` or a tool result | Tool poisoning and injected tool output |
@@ -339,6 +339,39 @@ Europe.
 the fields each detector reads. Indirect Prompt Injection never reads assistant
 text. MCP notifications, `GET` streams, and `DELETE` requests are not
 evaluated.
+
+### Files
+
+Files and images in user messages are sent to TrustGuard as
+[attachments](/trustguard/api/evaluate#attachments-and-ssrf), so
+[Document Analyzer](/trustguard/detectors/content-security#document-analyzer)
+can check them. The provider still receives the file exactly as the client sent
+it.
+
+| Provider | Files the plugin sends |
+|---|---|
+| OpenAI Chat | `file.file_data`, `image_url` |
+| OpenAI Responses | `input_file` (`file_data`, `file_url`), `input_image` |
+| Anthropic | `document` and `image` blocks with a `base64` or `url` source. A `text` source stays in the message: detectors that read messages check it, Document Analyzer does not |
+| Gemini | `inlineData`, `fileData` with an `http(s)` URI |
+
+- **Masking never rewrites a file.** It changes message text only. To stop a
+  file, use a detector set to **Block**.
+- **A file that TrustGuard cannot read can be blocked**, for example a corrupt
+  one. See [When a file cannot be read](/trustguard/detectors/content-security#when-a-file-cannot-be-read).
+- **URLs are fetched by TrustGuard.** If it cannot fetch one, or the evaluation
+  passes `timeout`, the plugin evaluates the request a second time without the
+  URLs. That can double the wait.
+
+Some files are not checked, and the request goes on without them being read:
+
+- A file sent by ID (`file_id`), a `gs://` URI, a Gemini Files URI, a URL that
+  cannot be fetched, and invalid base64. The plugin counts them in
+  `X-TrustGuard-Files-Unchecked` (with `expose_headers` on), in the log field
+  `trustguard.input.files_unchecked`, and in a warning in the Kong error log.
+- Audio parts, files outside user messages (such as in tool results or model
+  responses), and every file with `payload_mode: minimal`. These are not
+  counted.
 
 ### Verdict handling
 
@@ -363,7 +396,7 @@ reads `status` from the body:
 | `fail_mode` | `closed` | See [Failure behavior](#failure-behavior) |
 | `evaluate_input` / `evaluate_output` | `true` | Evaluate requests and responses |
 | `protocol` | `auto` | JSON-RPC 2.0 bodies go as `mcp`, others as `llm`. Or force `llm` or `mcp` |
-| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, or tool results, and Indirect Prompt Injection does not run. Request masking needs `payload_mode=full`: with `minimal` there is no provider body to forward, so a `transform` verdict falls to `transform_fallback` |
+| `payload_mode` | `full` | `full` sends the provider body. `minimal` sends `{"input": "<last user message>"}` only, with no system prompt, history, tool results, or files, and Indirect Prompt Injection does not run. Request masking needs `payload_mode=full`: with `minimal` there is no provider body to forward, so a `transform` verdict falls to `transform_fallback` |
 | `mask_request` / `mask_response` | `true` | Apply `transform` verdicts to the request or response, including response tool-call arguments |
 | `transform_fallback` | `block` | `block` or `forward` when a `transform` is not applied. `forward` sends the original, unmasked body |
 | `ask_policy` | `forward` | `forward` or `block` |
@@ -372,12 +405,13 @@ reads `status` from the body:
 | `mcp_block_status` | `200` | HTTP status of a blocked MCP call. The body is always a JSON-RPC error |
 | `max_body_bytes` | `9437184` | Larger bodies are not sent, and `fail_mode` applies. TrustGuard rejects bodies over 10 MiB with `413` |
 | `consumer_id_source`, `consumer_id_header`, `session_id_header`, `user_id_header`, `user_email_header`, `user_id_claim`, `user_email_claim`, `model_provider` | | See [step 5](#5-identify-the-consumer-and-the-user) |
-| `expose_headers` | `false` | Adds `X-TrustGuard-Input-Status`, `-Output-Status`, `-Input-Trace-Id`, `-Output-Trace-Id`, `-Input-Masked`, `-Output-Masked`, and `X-TrustGuard-Failure` to responses |
+| `expose_headers` | `false` | Adds `X-TrustGuard-Input-Status`, `-Output-Status`, `-Input-Trace-Id`, `-Output-Trace-Id`, `-Input-Masked`, `-Output-Masked`, `X-TrustGuard-Files-Unchecked`, and `X-TrustGuard-Failure` to responses |
 
 The verdicts are also added to Kong's log serializer as
 `trustguard.input.status`, `trustguard.input.trace_id`,
 `trustguard.output.status`, and `trustguard.output.trace_id`, so logging
-plugins such as `http-log` record them.
+plugins such as `http-log` record them. `trustguard.input.files_unchecked` is
+added when a [file](#files) was not checked.
 
 ### Failure behavior
 

@@ -376,6 +376,7 @@ local function failure(conf, direction, reason, retry_after)
   return true
 end
 
+-- The fourth result says the failure may come from a file URL: a rejected attachment or a timeout.
 local function evaluate(conf, req)
   local body = cjson.encode(req)
   local httpc = http.new()
@@ -392,14 +393,17 @@ local function evaluate(conf, req)
       ["User-Agent"] = "kong-neuraltrust-trustguard/" .. Plugin.VERSION,
     },
   })
-  if not res then return nil, "callout_failed: " .. tostring(err) end
+  if not res then return nil, "callout_failed: " .. tostring(err), nil, err == "timeout" end
   if res.status == 429 then
     local r = cjson.decode(res.body or "")
     local reason = "rate_limited" .. ((type(r) == "table" and type(r.reason) == "string") and ("_" .. r.reason) or "")
     return nil, reason, tonumber(res.headers["Retry-After"])
   end
   if res.status < 200 or res.status > 299 then
-    return nil, "http_" .. res.status
+    local r = cjson.decode(res.body or "")
+    local maybe_file = res.status == 400 and type(r) == "table" and type(r.error) == "string"
+      and r.error:find("invalid attachment", 1, true) ~= nil
+    return nil, "http_" .. res.status, nil, maybe_file
   end
   local r = cjson.decode(res.body or "")
   if not is_object(r) or type(r.status) ~= "string" then return nil, "bad_response" end
@@ -451,6 +455,178 @@ local function decide(conf, direction, r)
     return conf.transform_fallback == "block" and "block" or "allow"
   end
   return "allow" -- allow, report, skip
+end
+
+---------------------------------------------------------------------------------------------
+-- files in the request
+---------------------------------------------------------------------------------------------
+-- TrustGuard reads files from payload.attachments, while providers carry them inside the
+-- user message. take_files moves the bytes of each inline file into an attachment (moved,
+-- not copied, so the evaluated body does not double in size) and lists each URL as an
+-- attachment that TrustGuard fetches. put_files_back undoes the move on a masked body.
+local NOT_USER = { assistant = true, model = true, tool = true, system = true, developer = true }
+
+local function str(v)
+  return type(v) == "string" and v ~= "" and v or nil
+end
+
+-- Standard padded base64, the only form TrustGuard decodes, or nil.
+local function standard_base64(v)
+  if v:find("[%s_-]") then v = v:gsub("%s+", ""):gsub("-", "+"):gsub("_", "/") end
+  v = v:match("^([%w+/]+)=*$")
+  if not v or #v % 4 == 1 then return nil end
+  return v .. ("="):rep(-#v % 4)
+end
+
+-- One provider value (data URL, http(s) URL, or bare base64) as an attachment, or nil when
+-- TrustGuard could not read it: a provider file id, gs://, a Gemini Files URI (it needs the
+-- caller's key), or bad base64. One such entry would make TrustGuard reject the whole call.
+local function as_attachment(value, name, ctype)
+  local scheme = (value:match("^%s*(%a[%w+.-]*):") or ""):lower()
+  if scheme == "http" or scheme == "https" then
+    if value:lower():find("^%s*https?://generativelanguage%.googleapis%.com[:/].*/files/") then return nil end
+    return { filename = name, content_type = ctype, url = value }
+  end
+  if scheme == "data" then
+    local comma = value:find(",", 1, true)
+    local meta = comma and value:sub(1, comma - 1)
+    if not meta or not meta:lower():find(";%s*base64%s*$") then return nil end
+    ctype = str(meta:match("^%s*%a+:([^;]*)")) or ctype
+    value = value:sub(comma + 1)
+  elseif scheme ~= "" then
+    return nil
+  end
+  local data = standard_base64(value)
+  return data and { filename = name, content_type = ctype, data = data }
+end
+
+local function take_files(body)
+  local own = body.attachments
+  if own == cjson.null then own = nil end
+  local files = { own = own, list = {}, moved = {}, unchecked = 0, urls = 0 }
+  if own ~= nil and not is_array(own) then return files end
+
+  local function at(path, ...)
+    local out = {}
+    for i, k in ipairs(path) do out[i] = k end
+    for _, k in ipairs({ ... }) do out[#out + 1] = k end
+    return out
+  end
+
+  local function add(holder, path, key, name, ctype)
+    local value = str(holder[key])
+    if not value then return end
+    local a = as_attachment(value, name, ctype)
+    if not a then
+      files.unchecked = files.unchecked + 1
+      return
+    end
+    files.list[#files.list + 1] = a
+    if a.url then
+      files.urls = files.urls + 1
+    else
+      files.moved[#files.moved + 1] = { path = path, key = key, value = value }
+      holder[key] = ""
+    end
+  end
+
+  local parts
+  local function part(p, path)
+    local kind = (str(p.type) or ""):lower()
+    if kind == "image_url" or kind == "input_image" then
+      if is_object(p.image_url) then
+        add(p.image_url, at(path, "image_url"), "url", "image", "image/*")
+      else
+        add(p, path, "image_url", "image", "image/*")
+      end
+      if str(p.file_id) then files.unchecked = files.unchecked + 1 end
+    elseif (kind == "image" or kind == "document") and is_object(p.source) then
+      local src, src_path = p.source, at(path, "source")
+      local name = str(p.title) or (kind == "image" and "image" or "file")
+      local ctype = str(src.media_type) or (kind == "image" and "image/*" or "application/octet-stream")
+      -- A "text" source is plain text that TrustGuard already reads in the message.
+      if src.type ~= "text" then add(src, src_path, "data", name, ctype) end
+      add(src, src_path, "url", name, ctype)
+      if str(src.file_id) then files.unchecked = files.unchecked + 1 end
+      parts(src.content, at(src_path, "content"))
+    elseif kind == "file" or kind == "input_file" then
+      local f, f_path = p, path
+      if is_object(p.file) then f, f_path = p.file, at(path, "file") end
+      local name = str(f.filename) or "file"
+      add(f, f_path, "file_data", name, "application/octet-stream")
+      add(f, f_path, "file_url", name, "application/octet-stream")
+      if str(f.file_id) then files.unchecked = files.unchecked + 1 end
+    end
+    -- Gemini parts have no type, and its API takes both spellings.
+    for _, k in ipairs({ "inlineData", "inline_data" }) do
+      local d = p[k]
+      if is_object(d) then add(d, at(path, k), "data", "file", str(d.mimeType) or str(d.mime_type) or "application/octet-stream") end
+    end
+    for _, k in ipairs({ "fileData", "file_data" }) do
+      local d = p[k]
+      if is_object(d) then
+        local ctype = str(d.mimeType) or str(d.mime_type) or "application/octet-stream"
+        add(d, at(path, k), "fileUri", "file", ctype)
+        add(d, at(path, k), "file_uri", "file", ctype)
+      end
+    end
+  end
+
+  parts = function(c, path)
+    if is_object(c) then return part(c, path) end
+    if not is_array(c) then return end
+    for i, p in ipairs(c) do
+      if is_object(p) then part(p, at(path, i)) end
+    end
+  end
+
+  local function turn(m, path)
+    if not is_object(m) or NOT_USER[(str(m.role) or ""):lower()] then return end
+    parts(m.content, at(path, "content"))
+    parts(m.parts, at(path, "parts"))
+    part(m, path)
+  end
+
+  for _, root in ipairs({ "messages", "input", "contents" }) do
+    local v = body[root]
+    if is_array(v) then
+      for i, m in ipairs(v) do turn(m, { root, i }) end
+    else
+      turn(v, { root })
+    end
+  end
+  return files
+end
+
+-- Sets body.attachments to the caller's own entries plus the files found.
+local function attach_files(body, files, with_urls)
+  if #files.list == 0 then return end
+  local out = setmetatable({}, cjson.array_mt)
+  for _, a in ipairs(files.own or {}) do out[#out + 1] = a end
+  for _, a in ipairs(files.list) do
+    if with_urls or not a.url then out[#out + 1] = a end
+  end
+  body.attachments = #out > 0 and out or nil
+  -- TrustGuard takes attachments only beside "input" or "messages"; Gemini has "contents".
+  if body.input == nil and body.messages == nil then
+    body.messages = setmetatable({}, cjson.array_mt)
+    files.added_messages = true
+  end
+end
+
+-- Returns false when the masked body no longer has a file's place.
+local function put_files_back(tp, files)
+  for _, f in ipairs(files.moved) do
+    local node = tp
+    for _, k in ipairs(f.path) do
+      node = type(node) == "table" and node[k] or nil
+    end
+    if type(node) ~= "table" or node[f.key] ~= "" then return false end
+    node[f.key] = f.value
+  end
+  if #files.list > 0 then tp.attachments = files.own end
+  if files.added_messages then tp.messages = nil end
+  return true
 end
 
 ---------------------------------------------------------------------------------------------
@@ -529,7 +705,21 @@ function Plugin:access(conf)
   end
 
   if conf.evaluate_input then
-    local r, ferr, retry = evaluate(conf, build_request(conf, "input", protocol, payload, ctx.model))
+    local files = payload == body and protocol == "llm" and take_files(body) or nil
+    if files then attach_files(body, files, true) end
+    local r, ferr, retry, maybe_file = evaluate(conf, build_request(conf, "input", protocol, payload, ctx.model))
+    if maybe_file and files and files.urls > 0 then
+      -- A URL that TrustGuard cannot fetch, or fetches too slowly, must not fail a request
+      -- the provider could serve: evaluate the rest without the URLs.
+      files.unchecked = files.unchecked + files.urls
+      attach_files(body, files, false)
+      r, ferr, retry = evaluate(conf, build_request(conf, "input", protocol, payload, ctx.model))
+    end
+    if files and files.unchecked > 0 then
+      kong.log.warn("TrustGuard did not check ", files.unchecked, " file(s) of the request")
+      kong.log.set_serialize_value("trustguard.input.files_unchecked", files.unchecked)
+      set_out_header("X-TrustGuard-Files-Unchecked", files.unchecked)
+    end
     if not r then
       if failure(conf, "input", ferr, retry) then return end
     else
@@ -544,7 +734,7 @@ function Plugin:access(conf)
           if protocol == "mcp" then
             ok = tp.jsonrpc == "2.0"
           else
-            ok = conf.payload_mode == "full" and has_llm_root(tp)
+            ok = conf.payload_mode == "full" and has_llm_root(tp) and put_files_back(tp, files)
           end
         end
         if ok then
