@@ -71,7 +71,7 @@ block:
 | [GitHub Copilot](/integrations/github-copilot) | **Supported on tool calls** through Copilot's approval prompt. In Copilot cloud jobs, where nobody is there to answer, Ask is treated as a denial. |
 | [Codex](/integrations/codex) | **Allowed**, with a warning added to the agent context. On tool-result events, Ask is discarded without a decision or added context. |
 | [Gemini CLI](/integrations/gemini-cli) | **Supported on tool calls** through Gemini CLI's confirmation prompt, in an interactive session. On prompt events, the prompt is submitted with a warning because no dialog is available. |
-| [n8n](/integrations/n8n#5-wire-the-four-outputs) | **Routed to Block.** The outcome stays Ask, so a workflow can branch to an explicit approval step. Workflow connections determine whether execution continues. Since version 0.2.0, the node no longer fails on this status. |
+| [n8n](/integrations/n8n#5-wire-the-four-outputs) | **Routed to Block.** The outcome stays Ask, so a workflow can branch to an explicit approval step. Workflow connections determine whether execution continues. The node does not fail on this status. |
 | [LangChain](/integrations/langchain) | **Blocked** — the middleware has no Ask case and fails closed on anything it does not recognise. |
 | [Inference Hooks](/integrations/claude-enterprise) | **Allowed** because this integration returns only allow or deny and has no interactive prompt. |
 | [TrustGate](/integrations/trustgate) | **Blocked in Enforce** because the gateway has no interactive approval flow. In Observe, the verdict is recorded and traffic continues. |
@@ -213,11 +213,13 @@ A **result** is the content returned by the tool.
 | n8n | ⚠️ | ⚠️ | ⚠️ |
 | Inference Hooks | ✅ | ⚠️ | ❌ |
 | Copilot Studio | ✅ | ✅ | ❌ |
-| Claude Code | ✅ | ✅ | ❌ |
+| Claude Code | ✅ | ✅ | ⚠️ |
 | Cursor | ✅ | ✅ | ❌ |
-| Codex | ✅ | ✅ | ❌ |
-| Gemini CLI | ✅ | ✅ | ❌ |
-| GitHub Copilot | ✅ | ✅ | ❌ |
+| Codex | ✅ | ✅ | ⚠️ |
+| Gemini CLI | ✅ | ✅ | ⚠️ |
+| GitHub Copilot | ✅ | ✅ | ⚠️ |
+| Antigravity | ✅ | ✅ | ❌ |
+| Windsurf | ✅ | ✅ | ❌ |
 | Python SDK | ⚠️ | ⚠️ | ⚠️ |
 | Node.js SDK | ⚠️ | ⚠️ | ⚠️ |
 | REST | ⚠️ | ⚠️ | ⚠️ |
@@ -238,22 +240,28 @@ A **result** is the content returned by the tool.
 | n8n | ⚠️ | ⚠️ | ⚠️ |
 | Inference Hooks | ✅ | ⚠️ | ❌ |
 | Copilot Studio | ✅ | ✅ | ❌ |
-| Claude Code | ✅ | ✅ | ❌ |
+| Claude Code | ✅ | ✅ | ⚠️ |
 | Cursor | ✅ | ❌ | ❌ |
 | Codex | ✅ | ✅ | ❌ |
 | Gemini CLI | ✅ | ✅ | ❌ |
-| GitHub Copilot | ✅ | ⚠️ | ❌ |
+| GitHub Copilot | ✅ | ⚠️ | ⚠️ |
+| Antigravity | ✅ | ⚠️ | ⚠️ |
+| Windsurf | ✅ | ⚠️ | ❌ |
 | Python SDK | ⚠️ | ⚠️ | ⚠️ |
 | Node.js SDK | ⚠️ | ⚠️ | ⚠️ |
 | REST | ⚠️ | ⚠️ | ⚠️ |
 | Python middleware | ➖ | ➖ | ➖ |
 | Node.js middleware | ➖ | ➖ | ➖ |
 
-Tool-result hooks run after the tool call and cannot undo it. Claude Code and
-Codex can return a block decision and reason as post-tool feedback, but they do
-not replace the result content. Cursor adds the finding as an untrusted-content
-warning and does not return a permission decision. GitHub Copilot support is
-conditional because result replacement works only with its native payload.
+Tool-result hooks run after the tool call and cannot undo it. Claude Code
+and GitHub Copilot CLI replace the result with the masked version when the result
+shape allows it, Antigravity replaces it at `PostToolUse`, and Gemini CLI
+withholds it. Codex can return a block decision and reason as post-tool
+feedback, but it does not replace the result content. Cursor adds the finding as
+an untrusted-content warning and does not return a permission decision. A masked
+tool call runs with the masked input only where
+[When content is masked](#when-content-is-masked) says so; otherwise it is
+blocked.
 
 Middleware collectors see HTTP routes rather than model or tool calls, so they do
 not expose tool-level coverage. SDK integrations can send tool events explicitly.
@@ -265,6 +273,25 @@ It is available from [TrustGate](/trustgate/mcp/overview) on MCP, from
 [LangChain](/integrations/langchain) for bound tools, and from the
 [Inference Hooks](/integrations/claude-enterprise) transcript — where the only
 available response is to deny the whole inference.
+
+### When content is masked
+
+A masked prompt is blocked in every agent. Where the agent can rewrite a tool
+call, the call runs with the masked input; where it cannot, the call is
+blocked. A shell command is always blocked because a masked command would not
+run as intended. A tool result already exists when the hook runs, so where the
+agent cannot replace it, the result is withheld or the model sees the original
+marked as untrusted.
+
+| Agent | Prompt | Tool call | Tool result |
+| --- | --- | --- | --- |
+| Claude Code | Blocked | Shell commands (Bash, PowerShell) are blocked; other tools run with the masked input | The masked output replaces the result when its shape allows it; otherwise the original is shown to the model marked as untrusted |
+| Codex | Blocked | Shell commands are blocked; `apply_patch` and MCP tools run with the masked input | The original is marked as untrusted |
+| GitHub Copilot | Blocked | Shell commands are blocked; MCP tools run with the masked input | Copilot CLI: the masked output replaces the result. VS Code-compatible hooks: the original is marked as untrusted |
+| Gemini CLI | Blocked | Shell commands are blocked; other tools run with the masked input | The result is withheld from the model |
+| Antigravity | Blocked | Blocked | The masked output replaces the result |
+| Cursor | Blocked | Blocked | The original is marked as untrusted |
+| Windsurf | Blocked | Blocked | The original is marked as untrusted |
 
 ## Choose an integration
 

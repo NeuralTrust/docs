@@ -116,14 +116,9 @@ An MDM deployment consists of four components:
 {
   "data_url": "https://<your-trustguard-host>",
   "api_key": "tgk_…",
-  "fail_mode": "closed",
-  "transform_action": "deny"
+  "fail_mode": "closed"
 }
 ```
-
-`"transform_action": "deny"` blocks a prompt or tool call that matches a masking
-rule. It is the default; older plugin versions default to `ask`, so set it
-explicitly.
 
 | OS | Managed config path |
 | --- | --- |
@@ -305,7 +300,7 @@ echo '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command"
 | --- | :--: | :--: | :--: |
 | LLM input | ✅ | ✅ | ❌ |
 | LLM output | ➖ | ➖ | ➖ |
-| Tool call | ✅ | ✅ | ❌ |
+| Tool call | ✅ | ✅ | ⚠️ |
 | Tool result | ✅ | ✅ | ❌ |
 
 TrustGuard can evaluate Codex prompts, commands, and tool calls from a local
@@ -322,20 +317,10 @@ verdict depends on the event:
 
 Use a **Block** gate wherever you need a stop.
 
-**Mask.** The hooks cannot replace a prompt, and they do not rewrite tool
-arguments. `transform_action` in `codex.json` sets what happens when a masking rule
-matches:
-
-| `transform_action` | Prompt or tool call | Tool result |
-|---|---|---|
-| `deny` | Blocked | Withheld |
-| `ask` | Continues with a warning | Withheld |
-| `allow` | Continues with a warning | Reaches the model |
-
-The default is `deny`. Older plugin versions default to `ask`.
-
 **Limits.** The hooks require the bootstrap scripts on disk; the configuration
-file alone is not sufficient. This collector does not support redaction.
+file alone is not sufficient. A masked prompt or shell command is blocked;
+`apply_patch` and MCP tool calls run with the masked input. A tool result is
+not replaced.
 
 A `PostToolUse` block cannot undo a tool call that already ran. The plugin returns
 `decision: "block"` with a reason, mirrors that reason in `additionalContext`, and
@@ -372,7 +357,7 @@ managed file includes `api_key`:
 - **Locked:** `api_key`, `data_url`, `fail_mode`. A user file and environment
   variables cannot replace them.
 - **User-overridable settings** may still be loaded from
-  `~/.trustguard/codex.json`: `timeout_ms`, `transform_action`, `events`,
+  `~/.trustguard/codex.json`: `timeout_ms`, `events`,
   `consumer_id`.
 
 Without a managed file, all configuration is loaded from
@@ -462,8 +447,6 @@ Gate on `source.application` and/or `tool.name` / `tool.command`.
 | Symptom | Cause |
 |---|---|
 | An `ask` gate did not stop anything | Expected. Codex has no Ask dialog. See [Coverage](#coverage) and use a **Block** gate |
-| A masking policy only warns | `transform_action` is `ask`, the default in older plugin versions. Set `"transform_action": "deny"` to block instead. This collector cannot redact |
-| A masking policy blocks prompts | Expected with `transform_action: "deny"`, the default. Set `"ask"` to continue with a warning |
 | Every prompt is blocked with "hook failed" | `onFailure = "block"` is set and the hook did not finish. Check that the script is at the path in `requirements.toml` and is executable |
 | No events in **Activity** from the ChatGPT desktop app | The hooks are waiting for review. Open **Settings → Hooks** and select **Trust all** |
 | No events in **Activity** | The hook bootstraps are not on disk, no policy is assigned to the collector, or the managed `codex.json` is missing or has the wrong `data_url` |
