@@ -27,7 +27,7 @@ return {
               description = "auto: JSON-RPC 2.0 bodies are sent as mcp, everything else as llm." } },
           { payload_mode = { type = "string", default = "full", one_of = { "full", "minimal" },
               description = "full: the provider body as sent (system prompt, history, tools, tool results). "
-                .. "minimal: only {input: last user message}; Indirect Prompt Injection cannot run." } },
+                .. "minimal: only {input: last user message}; Indirect Prompt Injection cannot run and files are not checked." } },
           { max_body_bytes = { type = "integer", default = 9437184, between = { 1024, 10485760 },
               description = "Bodies larger than this are not sent; fail_mode decides." } },
 
@@ -73,7 +73,7 @@ return {
 
           -- Observability
           { expose_headers = { type = "boolean", default = false,
-              description = "Add X-TrustGuard-* headers (status, trace id, failure reason) to the client response." } },
+              description = "Add X-TrustGuard-* headers (status, trace id, unchecked files, failure reason) to the client response." } },
         },
     } },
   },
