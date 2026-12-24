@@ -7,7 +7,7 @@
  *   trustguard.consumer_id    caller (developer app / client_id); falls back to developer.app.name, client_id
  *   trustguard.user.id        end user id from the verified token (sub / oid)
  *   trustguard.user.email     end user email from the verified token
- *   trustguard.session_id     conversation id; falls back to header X-Session-Id, then messageid
+ *   trustguard.session_id     conversation id; falls back to header X-Session-Id, else not sent
  * Config (environment property set "trustguard"): see env-config/trustguard.properties
  *
  * Outputs:
@@ -147,9 +147,11 @@ function main() {
   // Never add gateway_id (403 with a collector key) or application_id (400 on /v1).
   var req = { protocol: protocol, direction: direction, payload: payload };
 
-  var session = tgFirst('trustguard.session_id', 'request.header.x-session-id', 'messageid');
-  tgSet('trustguard.session_id', session);
-  req.session_id = session;
+  var session = tgFirst('trustguard.session_id', 'request.header.x-session-id');
+  if (session !== '') {
+    tgSet('trustguard.session_id', session);
+    req.session_id = session;
+  }
 
   var consumer = tgFirst('trustguard.consumer_id', 'developer.app.name', 'client_id');
   if (consumer !== '') { req.consumer_id = consumer; }
