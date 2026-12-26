@@ -42,6 +42,8 @@ are opt-out: set one to `false` to leave it out
 | `global.preserveExistingSecrets` | `false` | For GitOps: pre-create every Secret and set `true`. |
 | `global.proxy` | Only when egress goes through a proxy | Sends outbound calls through your corporate proxy — see [Corporate egress proxy](#corporate-egress-proxy). |
 | `data-plane-api.dataPlane.components.api.egress.allowedNetworks` | Only when TrustTest targets run on your network | Lets TrustTest reach the private ranges you list, such as `["10.20.0.0/16"]`. Public addresses only otherwise — see [Targets on your network](#targets-on-your-network). |
+| `global.storageClass` | Set before the first install | StorageClass of every volume the chart creates. Encryption at rest comes from this class; see [Encryption at rest](#encryption-at-rest). |
+| `global.preflight.enabled` | `true` with plain Helm, Flux or Argo CD | Runs a check from inside the cluster before each install and upgrade, and stops it on a failure; see [Preflight without ntctl](/neuraltrust/deployment/validation#without-ntctl). |
 | `global.telemetry.rawRetention` | Empty keeps 90 days | Hybrid: how long TrustGate and TrustGuard keep raw payloads in your PostgreSQL. Whole hours such as `"4320h"`, or `"0"` to keep everything. Older rows are deleted hourly. |
 | `global.observability.operationalTelemetry` | `false` by default; recommended `true` | TrustGate and TrustGuard report their own health: request rate, errors, and latency — see [Operational telemetry](#operational-telemetry). |
 
@@ -350,7 +352,7 @@ global:
 | Key | Effect |
 | --- | --- |
 | `authMode: iam` | TrustGate, TrustGuard and data-plane-api send a Google access token as the AUTH password (`REDIS_LOGIN=gcp`). No Redis password is needed: leave any `<service>.redis.existingSecret` unset. |
-| `cluster: true` | A cluster client seeded from the discovery endpoint (`REDIS_CLUSTER=true`). A Redis Cluster has database 0 only, so a non-zero `agentgateway.redis.db` or data-plane-api `redis.db` is refused. |
+| `cluster: true` | A cluster client seeded from the discovery endpoint (`REDIS_CLUSTER=true`). A Redis Cluster has database 0 only, so a non-zero `agentgateway.redis.db`, `trustguard.redis.db` or data-plane-api `redis.db` is refused. |
 | `caSecret` | A Secret holding the server CA bundle, mounted at `/etc/neuraltrust/redis-ca/ca.pem` (`REDIS_TLS_CA_FILE`), including in data-plane-api's evaluation Jobs. |
 
 Each service account needs `roles/redis.dbConnectionUser`. For Memorystore,
@@ -364,6 +366,29 @@ kubectl create secret generic redis-ca -n neuraltrust --from-file=ca.pem=./redis
 
 These keys apply only to a Redis you run (`deploy: false`). Installs that set
 none of them render unchanged.
+
+### Sharing one Redis
+
+TrustGate and TrustGuard use database `0` by default. To give one of them its own
+database in a Redis that is not a cluster, set `agentgateway.redis.db` or
+`trustguard.redis.db`, as a string such as `"1"`.
+
+### Encryption at rest
+
+The chart does not encrypt volumes itself. Encryption comes from the StorageClass
+for the stores that run in the cluster, and from the provider's own setting for
+managed ones. Prompts and responses are in PostgreSQL in Hybrid, and in ClickHouse
+in External and Central. Set the class before the first install:
+
+```yaml
+global:
+  storageClass: "<encrypted-storage-class>"
+```
+
+A component's own `persistence.storageClass` wins over it. A volume cannot change
+its class later, so an install that is already running keeps the one it has. The
+settings per platform, and how to check an existing install, are in the chart's
+[encryption at rest guide](https://github.com/NeuralTrust/neuraltrust-platform/blob/main/docs/encryption-at-rest.md).
 
 ## Ingress
 
@@ -440,6 +465,8 @@ data-plane-api:
 - single-label names such as `redis`.
 
 Evaluation Jobs (`k8sJobs.enabled`) get the same settings, with nothing else to configure. A target signed by a corporate CA also needs [`global.customCaCert`](#corporate-egress-proxy).
+
+A finished evaluation Job is deleted after 60 seconds; its results are already stored. To read the logs of finished Jobs, raise `data-plane-api.dataPlane.components.api.k8sJobs.ttlSecondsAfterFinished`.
 
 ## Firewall
 
@@ -754,6 +781,8 @@ chart and the wizard generate.
 | `PLAYGROUND_TOKEN_PUBLIC_KEYS` | Usually empty in Hybrid | RS256 public keys that verify playground and diagnostics tokens minted by the control plane; a bare PEM or a JSON array of `{kid, pem}`. Falls back to `ADMIN_M2M_PUBLIC_KEYS` when unset. Config-sync data planes also receive these keys in the snapshot. |
 | `PROXY_SERVE_HYBRID_GATEWAYS` | Leave the default | Whether this proxy serves gateways entitled as `data_plane=hybrid`. Defaults to the value of `CONFIG_SYNC_DATA_PLANE_ENABLED`, so a config-sync data plane serves them and a hosted proxy answers **421** for them instead. Set `true` only on a customer-run data plane that is not DB-less. |
 | `PROVIDER_ALLOW_PRIVATE_NETWORKS` | Leave unset on your own install | Whether gateways may reach model providers and guardrail services such as Azure Content Safety on private, loopback or link-local addresses. Defaults to `true`, because a self-run gateway normally reaches your private model hosts and private endpoints. Set `false` if people you do not fully trust can configure gateways, so they cannot aim TrustGate at your internal network. |
+| `SERVER_PROXY_BODY_LIMIT_MIB` | Leave the default | The largest LLM request body the proxy accepts, in MiB, counted after a compressed body is decompressed: a whole number from 8 to 128. Defaults to `128`. Larger requests answer **413**. The MCP and agent listeners always accept 8 MiB. |
+| `SERVER_PROXY_BODY_BUDGET_MIB` | Raise it with the pod's memory limit | Memory, in MiB, one proxy pod may hold for the part of request bodies above 8 MiB. Defaults to `256`, and must be at least twice the body limit. A request that finds no room within 5 seconds answers **503** with `Retry-After`. |
 | `PROVIDER_MAX_RETRIES` | Leave the default | How many more times a failed provider call is sent to the same registry. Defaults to `0`: each retry is a request the provider may bill, and client SDKs already retry on their own. When raised, it applies to transport errors, `5xx`, `429` and `408`; a call that timed out on the gateway's side is never retried on the same registry. Moving on to another registry is the application's [fallback](/trustgate/llm/routing#fallback). |
 | `MODEL_ARMOR_ALLOW_AMBIENT_IDENTITY` | Leave unset on your own install | Whether Model Armor policies may authenticate as the gateway's own cloud identity (Workload Identity, application default credentials or service-account impersonation) instead of a service-account key. Defaults to `true`. Set `false` under the same condition as above, so nobody who configures a gateway can borrow its identity. |
 

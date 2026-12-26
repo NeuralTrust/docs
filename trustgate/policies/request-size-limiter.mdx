@@ -31,30 +31,17 @@ Open **Policies** → **Library** → **Request Size Limiter**.
 The form prints the resolved figure under the field — *= 10,485,760 bytes*. Read
 it, because of this:
 
-<Warning>
-**The default of 10 megabytes can never fire.** The gateway's own HTTP layer
-refuses a body larger than **8 MiB — 8,388,608 bytes** before any policy runs, and
-that wire limit is not configurable. Any **Allowed Payload Size** at or above
-8,388,608 bytes is unreachable: the request is already gone by the time the
-policy would see it.
-
-So raising the setting buys you nothing — there is no headroom above 8 MiB to
-grant. The useful range is strictly *below* it, and the only reason to set this
-field at all is to refuse bodies the gateway would otherwise have accepted. Read
-the *= N bytes* line and keep it under 8,388,608.
-</Warning>
-
 <Note>
-**A body over the wire limit is refused with `413` by the HTTP server, not by
-this policy.** No policy runs, so no decision is recorded and the request's
-**Policies** tab in **Activity** has nothing to show for it. A `413` with no
-decision behind it is the wire limit, not a misconfigured ceiling.
+**The gateway has its own ceiling above this one.** The LLM gateway refuses a
+request body over **128 MiB**, and the MCP gateway one over **8 MiB**, before any
+policy runs. An **Allowed Payload Size** above that never fires. A compressed
+body is counted after it is decompressed.
 
-The refusal carries the HTTP layer's own default body, and it is not JSON: the
-content type is `text/plain; charset=utf-8`, the body is the literal string
-`Request Entity Too Large`, and the connection is closed straight after. A
-client that parses every error body as JSON will fail on this one rather than
-report it.
+That refusal is also a `413`, with `"error": "request_too_large"` and a message
+that states the limit. No policy ran, so no decision is recorded and the request's
+**Policies** tab in **Activity** has nothing to show for it. In a
+[self-hosted data plane](/neuraltrust/deployment/configuration#trustgate-data-plane-environment)
+the LLM limit can be lowered.
 </Note>
 
 ### Character limits
@@ -89,12 +76,8 @@ body of unknown size. That is the point — a declared size can be judged before
 the body is read — but it also refuses well-behaved clients that stream, so turn
 it on only where every caller is yours.
 
-<Warning>
-**On MCP this setting refuses every tool call.** An MCP tool call reaches the
-policy with no HTTP headers attached at all, so the header is always missing and
-the check always fires. If the policy's scope touches any MCP application, leave
-this off.
-</Warning>
+It never refuses an MCP tool call: the gateway measures the call itself, so its
+size is always known.
 
 ### Scope
 
@@ -190,7 +173,7 @@ ceilings from those.
 | Over the byte ceiling | `413`, refused | Recorded, **request served** |
 | Over the character ceiling | `413`, refused | Recorded, **request served** |
 | No `Content-Length`, and it is required | `411`, refused | Recorded, then measured as usual |
-| Over the gateway's 8 MiB wire limit | **`413` from the HTTP layer, no policy runs, nothing recorded** | **`413` from the HTTP layer, no policy runs, nothing recorded** |
+| Over the gateway's own limit (128 MiB on LLM, 8 MiB on MCP) | **`413` from the gateway, no policy runs, nothing recorded** | **`413` from the gateway, no policy runs, nothing recorded** |
 | An MCP tool call over a ceiling | `-32001` inside a `200` response | Recorded, call served |
 | Zero or negative ceiling configured | Rejected at save time | Rejected at save time |
 
@@ -200,8 +183,8 @@ nothing that can make it fail open or closed.
 
 ### Limits
 
-- **It cannot see anything larger than 8 MiB.** The wire limit gets there first,
-  and it is not configurable.
+- **It cannot see anything above the gateway's own limit**, 128 MiB on LLM and
+  8 MiB on MCP. That limit gets there first.
 - **Request leg only.** The size of the model's answer is not checked, on any
   mode.
 - **It measures the body as one blob.** There is no per-field, per-message or
@@ -209,8 +192,8 @@ nothing that can make it fail open or closed.
   single enormous prompt.
 - **Character counting includes the serialisation**, not just the text.
 - **On MCP it measures the tool name and its arguments**, not the HTTP request.
-- **Requiring `Content-Length` refuses every MCP tool call** and every chunked
-  client.
+- **Requiring `Content-Length` refuses every chunked client** on LLM traffic. MCP
+  tool calls are not affected.
 - **It is not a substitute for model limits.** Prompts that do not fit the
   resolved model are already rejected on the chat path. This policy is about not
   reading the body at all.
@@ -292,12 +275,11 @@ decision records.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Large requests are refused although the ceiling is well above them | The gateway's 8 MiB wire limit fired first | Expected, and not adjustable. Nothing above 8,388,608 bytes reaches a policy |
-| Raising **Allowed Payload Size** changed nothing | It was already at or above the wire limit | The useful range is below 8 MiB; the setting only *tightens* |
-| `413` with no decision on the request's **Policies** tab | The wire limit refused it before any policy ran | Expected. That `413` is not this policy |
+| Large requests are refused although the ceiling is well above them | The gateway's own limit fired first: 128 MiB on LLM, 8 MiB on MCP | Expected. The message of the `413` states the limit |
+| Raising **Allowed Payload Size** changed nothing | It was already at or above the gateway's own limit | The setting only *tightens* that limit |
+| `413` with no decision on the request's **Policies** tab | The gateway's own limit refused it before any policy ran | Expected. That `413` is not this policy |
 | The policy will not save | **Max Characters per request** is 0, or the payload size is 0 | Both must be positive; the console accepts 0 in the character field and the gateway does not |
 | Requests are refused for characters although they look short | The count includes the whole serialised body — history, tool definitions, attachments | Have a real request measured — the gateway reports its character count on the response — and set the ceiling from that |
-| Every MCP tool call is refused with `-32001` | **Reject undeclared content length** is on, and MCP requests carry no headers | Turn it off, or scope the policy away from MCP applications |
 | A chunked or streaming client is refused with `411` | It sends no `Content-Length` | That is what the setting does. Turn it off, or have the client declare its size |
 | The byte ceiling never fires on MCP traffic | On MCP the policy measures the tool name and its arguments, not the HTTP body | Size a separate, tighter policy for MCP applications |
 | Nothing is ever refused | The policy is in **Observe**, or the traffic is not in scope | Switch to **Enforce**; check **Coverage** on the policy, and that its Scope does not read **Matches nothing** |
