@@ -334,10 +334,11 @@ is always the first call. Start with the request alone, measure what it costs
 you, and only then turn this on.
 
 <Note>
-**A streamed response is not inspected**, even with **Inspect model responses**
-on. Only a non-streamed response is evaluated, because every part of a stream
-would be another call to AWS, which limits how many it accepts per account and
-region.
+With **Inspect model responses** on, a streamed response is inspected as it is
+generated, with one call to AWS per block of text. A block cuts the stream, and
+*Anonymize* masks the text that has not been sent yet; when the sensitive text has
+already reached the client, the stream is cut. If AWS cannot be reached or
+throttles the call, the stream continues.
 </Note>
 
 ### When triggered
@@ -422,7 +423,7 @@ that fails is never a silent pass-through.
 | The upstream answered with an error (a non-2xx status) | The response is not inspected, recorded as not inspected | Same |
 | AWS evaluated only part of the text (partial coverage) and nothing it did evaluate blocks | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
 | AWS intervened in a way this plugin cannot read | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
-| AWS rejects the content of the call, or the gateway cannot decode the request/response body before calling AWS | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
+| The text is above about 200 KB, AWS rejects the content of the call, or the gateway cannot decode the request/response body before calling AWS | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
 
 **Observe never masks.** It records what would have happened and forwards the
 original text. Masking is only ever applied in **Enforce**.
@@ -468,14 +469,15 @@ block.
   guardrail relying on it looks healthy and allows everything.
 - **Inspect model responses is off by default.** Only the request is screened
   until you turn it on; turning it on doubles the calls to AWS per turn.
-- **A streamed response is not inspected**, even with **Inspect model
-  responses** on.
+- **A streamed response is inspected as it is generated**, with **Inspect model
+  responses** on. Text released before a violation has already reached the reader.
 - **Text only.** Files, images and audio are not sent to AWS. A request on a
   route that carries no chat is not inspected: it is forwarded and recorded as
   not inspected, never refused. The same holds for an upstream error response.
-- **Long texts are sent whole.** The gateway does not shorten or split the
-  message. AWS judges it, rejects it, or evaluates only part of it, and a part
-  evaluated only in part blocks in Enforce.
+- **Long texts are split.** A text above 24,000 bytes is sent in several
+  overlapping calls, one after another, so it costs more calls and more time. A
+  text above about 200 KB is refused in Enforce before any call, and only recorded
+  in Observe.
 - **LLM traffic only.** The policy does not apply to MCP (Model Context Protocol)
   tool calls.
 

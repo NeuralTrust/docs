@@ -1,0 +1,135 @@
+---
+title: "Alinia"
+sidebarTitle: "Alinia"
+description: "Check prompts and model responses against a detection configuration you saved in Alinia, and refuse what it flags."
+---
+
+The **Alinia** policy sends text to Alinia's moderation API, which checks it
+against a **detection configuration** you saved in Alinia. The policy either
+**blocks** the call or lets it through. It never rewrites the text.
+
+Applies to **LLM** traffic only. Text only.
+
+---
+
+## Before you configure
+
+You need two things from your Alinia account:
+
+- an **API key**;
+- the **ID of a detection configuration**, a UUID. The configuration defines which
+  guardrails run and their thresholds.
+
+To judge answers by other criteria than questions, save a second configuration
+for the response.
+
+---
+
+## Configure the policy
+
+Open **Policies** → **Library** → **Alinia**.
+
+| Field | What to enter |
+|---|---|
+| **API Key** | Your Alinia key. Required. It is never sent back to the browser. |
+| **Endpoint** | Alinia's moderation endpoint, `https` only. Default: `https://eu.api.alinia.ai/v1/chat/moderations`. Changing it asks for the API key again. |
+| **Detection Configuration ID** | The UUID of the configuration saved in Alinia. Required. |
+| **Response Detection Configuration ID** | Optional. The UUID of the configuration used for the model's response, instead of the one above. |
+| **Failure mode** | What happens when Alinia cannot evaluate a request. *Open* (the default) lets it through; *Closed* blocks it in **Enforce** and records it in **Observe**. |
+| **Block Message** | Optional. The text the caller receives on a block. Default: `This content violates our usage policy.` |
+
+The policy checks both the request and the model's response.
+
+Start in **Observe**, read the decisions in **Activity**, then switch to
+**Enforce**.
+
+---
+
+## How the decision is made
+
+<Steps>
+<Step title="The request">
+Only the newest user message is sent. The system prompt, earlier turns and tool
+results are not. A flagged message is refused before the model is called.
+</Step>
+
+<Step title="The response">
+The model's answer is sent with the user's last question as context.
+</Step>
+
+<Step title="A flagged verdict refuses the call">
+In **Enforce** the caller gets `403`. The body names the policy and the categories
+Alinia flagged:
+
+```json
+{
+  "error": {
+    "type": "content_flagged",
+    "message": "This content violates our usage policy.",
+    "policy": "Alinia production",
+    "categories": ["..."]
+  }
+}
+```
+
+In **Observe** the verdict is recorded and the call continues.
+</Step>
+</Steps>
+
+A streamed response is checked as it is generated, one block of text at a time. A
+violation cuts the stream; see
+[Detecting a block in a stream](/trustgate/policies/guardrails#detecting-a-block-in-a-stream).
+
+### Modes and failures
+
+| Situation | Enforce | Observe |
+|---|---|---|
+| Alinia flags the text | `403`, decision `block` | Decision `reported`, call continues |
+| Alinia is unreachable, too slow or rate limiting, or it rejects the key or the configuration ID | **Failure mode** *Open*: decision `failed_open`, call continues. *Closed*: `403` | Recorded, call continues |
+| The text is longer than about 200,000 characters, or Alinia refuses it for its size | `403`, decision `failed_closed`, whatever the **Failure mode** | Recorded, call continues |
+| The request is on a route that carries no chat (images, audio, files) | Forwarded, recorded as not inspected | Forwarded, recorded as not inspected |
+
+<Warning>
+With *Open*, a wrong key or configuration ID lets every request through unchecked,
+and the caller sees nothing different. Look for `failed_open` in **Activity** on
+the first requests.
+</Warning>
+
+### Limits
+
+- **It cannot mask.** To redact text, use [TrustGuard](/trustgate/policies/trustguard-guardrail)
+  or [Regex Replace](/trustgate/policies/regex-replace).
+- **Long texts are split.** Alinia accepts 10,000 characters per message, so a longer
+  text is sent in several overlapping calls. It is flagged when any part is.
+- **Two calls per turn.** The policy calls Alinia once for the request and once
+  for the response, and a streamed response takes one call per block of text.
+- **LLM traffic only.** The policy does not apply to MCP tool calls.
+
+---
+
+## Verify the policy
+
+<Steps>
+<Step title="Control">
+In the **Playground**, pick an application the policy applies to and send a harmless
+prompt. Expect a normal reply and the decision **`allowed`**. **`failed_open`** means
+Alinia did not give a verdict: check the key, the endpoint and the configuration ID.
+</Step>
+
+<Step title="Observe">
+Send a prompt your detection configuration should flag. Expect the decision
+**`reported`** on the request's **Policies** tab in **Activity**.
+</Step>
+
+<Step title="Enforce">
+Switch to **Enforce** and send it again. Expect `403` and the decision **`block`**.
+</Step>
+</Steps>
+
+---
+
+## Related
+
+- [Guardrails](/trustgate/policies/guardrails) — the other guardrail policies, and how to choose between them
+- [Policies overview](/trustgate/policies/overview) — scope, modes and policy chains
+- [Error codes](/trustgate/endpoints/errors) — how your code recognises a block

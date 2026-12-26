@@ -1,13 +1,18 @@
 ---
 title: Integrations
-description: "Forward NeuralTrust alert findings to your SIEM. Connect Microsoft Sentinel, Datadog, Splunk, Elastic, IBM QRadar, CrowdStrike Falcon Next-Gen SIEM, Rapid7 InsightIDR, or a generic webhook and stream each new alert as an OCSF Detection Finding."
+description: "Forward NeuralTrust alert findings and audit logs to your SIEM. Connect Microsoft Sentinel, Datadog, Splunk, Elastic, IBM QRadar, Google SecOps, CrowdStrike Falcon Next-Gen SIEM, Rapid7 InsightIDR, or a generic webhook and stream events in OCSF."
 ---
 
 # Integrations
 
 The **Integrations** view in the Telemetry section connects [Alerts](/platform/alerts) to your security tooling. Once a destination is connected, every **new** alert is rendered as an <Tooltip tip="Open Cybersecurity Schema Framework">OCSF</Tooltip> Detection Finding and delivered to it in near real time.
 
-This forwards **alert findings** derived from TrustGuard and TrustGate telemetry — the security detections raised in [Alerts](/platform/alerts). To forward the tenant **audit trail** (authentication, user management, configuration changes) instead, see [Audit Logs](/platform/audit-logs).
+Each destination can receive two streams. You turn them on or off in its **Filters** tab, and at least one stays on:
+
+| Stream | What it sends |
+|---|---|
+| **Alert findings** | The security detections raised in [Alerts](/platform/alerts), derived from TrustGuard and TrustGate telemetry. |
+| **Audit logs** | The tenant audit trail: sign-ins, user management, and configuration changes. See [Audit log format](#audit-log-format). |
 
 ---
 
@@ -50,7 +55,7 @@ You can connect more than one destination — each new alert fans out to every c
 
 ## OCSF Detection Finding format
 
-Every destination receives the same **OCSF Detection Finding** document (class UID **2004**, category **Findings**). Splunk, Datadog, Elastic, Rapid7 InsightIDR, and webhooks get this JSON as the event body; QRadar receives a LEEF mapping derived from it; Sentinel wraps it for Log Analytics.
+For alert findings, every destination receives the same **OCSF Detection Finding** document (class UID **2004**, category **Findings**). Splunk, Datadog, Elastic, Rapid7 InsightIDR, and webhooks get this JSON as the event body; QRadar receives a LEEF mapping derived from it; Sentinel wraps it for Log Analytics.
 
 ### Top-level fields
 
@@ -194,6 +199,83 @@ Map OCSF severity to labels:
 
 ---
 
+## Audit log format
+
+Turn on **Audit logs** in the destination's **Filters** tab to stream the [audit trail](/platform/audit-logs). Forwarding starts with events recorded after you turn it on; earlier events are not sent. Events usually arrive within a few minutes. The severity and source filters do not apply to this stream: every audit event is sent.
+
+<Warning>
+  Audit logs can include user email addresses, IP addresses, user agents, and resource identifiers. Turn the stream on only for a destination approved to hold that data.
+</Warning>
+
+Each audit event is one OCSF document in one of three classes:
+
+| `class_uid` | Class | Events |
+|---|---|---|
+| `3002` | Authentication | Sign-ins and sign-outs, successful or failed |
+| `3003` | Authorize Session | Privileges or groups assigned to a session |
+| `6003` | API Activity | Everything else, such as policy, gateway, user, and role changes |
+
+The main fields are:
+
+| Field | Description |
+|---|---|
+| `metadata.uid` | Unique id of the audit event |
+| `metadata.tenant_uid` | Team ID |
+| `metadata.version` | OCSF schema version: `1.3.0`, or `1.1.0` for Google SecOps |
+| `time` | When the event occurred (ms epoch) |
+| `severity_id` | Always `1` (Informational) |
+| `status` | Outcome of the action, such as `Success` |
+| `message` | Description of the action |
+| `actor.user` or `user` | Who did it: `uid` and `email_addr`. System, SCIM, and API actors are in `actor.invoked_by` |
+| `api.operation` | Event type, such as `policy.updated` (API Activity) |
+| `resources` | The resource the event touched: `uid`, `name`, and `type` (API Activity) |
+| `src_endpoint.ip` | Client IP address, when known |
+| `http_request.user_agent` | Client user agent, when known |
+
+```json
+{
+  "class_uid": 6003,
+  "class_name": "API Activity",
+  "category_uid": 6,
+  "activity_id": 3,
+  "activity_name": "Update",
+  "severity_id": 1,
+  "severity": "Informational",
+  "status_id": 1,
+  "status": "Success",
+  "time": 1781015538000,
+  "message": "Policy updated",
+  "actor": {
+    "user": { "uid": "user-9", "email_addr": "ana@example.com" }
+  },
+  "api": {
+    "operation": "policy.updated",
+    "service": { "name": "NeuralTrust" }
+  },
+  "resources": [
+    { "uid": "pol-3", "name": "PII redaction", "type": "policy" }
+  ],
+  "src_endpoint": { "name": "NeuralTrust console", "ip": "203.0.113.7" },
+  "metadata": {
+    "uid": "evt-8f2c",
+    "version": "1.3.0",
+    "tenant_uid": "team-1",
+    "product": { "name": "NeuralTrust AlertEngine", "vendor_name": "NeuralTrust" }
+  }
+}
+```
+
+Some destinations keep audit logs apart from findings:
+
+| Destination | Where audit logs land |
+|---|---|
+| Splunk | Source type `neuraltrust:audit`, or the **Audit Source Type** you set |
+| Microsoft Sentinel | Custom log table `NeuralTrustAuditLog`, or the **Audit Log Type** you set |
+| IBM QRadar | LEEF 2.0 events with event ID `audit` and the keys `usrName`, `src`, `action`, `outcome`, `target`, and `targetType` |
+| Other destinations | The same place as findings. Tell them apart by `class_uid` |
+
+---
+
 ## Connect a destination
 
 Open **Telemetry → Integrations**, choose a provider, and fill in its connection fields. Connections are **validated on save** — malformed settings are rejected before any alert is forwarded — and every secret is **encrypted at rest**.
@@ -206,7 +288,8 @@ Open **Telemetry → Integrations**, choose a provider, and fill in its connecti
     |---|---|---|
     | **Workspace ID** | Yes | Log Analytics workspace ID (GUID). |
     | **Shared Key** | Yes | Workspace primary or secondary key (base64). |
-    | **Log Type** | No | Custom log table name (default `NeuralTrustAlert`). |
+    | **Log Type** | No | Custom log table name for alert findings (default `NeuralTrustAlert`). |
+    | **Audit Log Type** | No | Custom log table name for audit logs (default `NeuralTrustAuditLog`). |
 
     Find both values in the Azure portal under **Log Analytics workspace → Agents → Log Analytics agent instructions**.
   </Accordion>
@@ -230,7 +313,8 @@ Open **Telemetry → Integrations**, choose a provider, and fill in its connecti
     | **HEC URL** | Yes | HEC base URL. Splunk Cloud trial: `https://inputs.<stack>.splunkcloud.com:8088`. Production: `https://http-inputs-<stack>.splunkcloud.com` (port 443). |
     | **HEC Token** | Yes | HTTP Event Collector token. |
     | **Index** | No | Target index. |
-    | **Source Type** | No | Event source type (default `neuraltrust:alert`). |
+    | **Source Type** | No | Source type for alert findings (default `neuraltrust:alert`). |
+    | **Audit Source Type** | No | Source type for audit logs (default `neuraltrust:audit`). |
     | **Skip TLS verification** | No | Disable SSL verification for the HEC endpoint. |
     | **CA Certificate** | No | Optional PEM CA for custom TLS verification. |
   </Accordion>
@@ -317,19 +401,18 @@ Open **Telemetry → Integrations**, choose a provider, and fill in its connecti
   </Accordion>
 </AccordionGroup>
 
-Use **Test connection** after saving to send a synthetic finding through the destination and confirm connectivity before real alerts depend on it.
+Use **Test connection** to send synthetic events for each stream you turned on through the destination, and confirm connectivity before real events depend on it.
 
 ---
 
 ## Delivery filters
 
-A connected destination forwards **all** matching alerts by default. Filters only narrow that stream:
+A connected destination forwards **all** alerts by default. In the **Filters** tab, under **Alert findings**, you can narrow that stream. The filters do not affect audit logs:
 
 | Filter | Effect |
 |---|---|
-| **Minimum severity** | Forward only alerts at or above a severity floor (e.g. `High` sends High and Critical). |
-| **Sources** | Restrict to specific products (TrustGuard, TrustGate, Cross). Empty = all. |
-| **Severities** | An explicit severity allow-list, when you want an exact set rather than a floor. Empty = all. |
+| **Severity filter** | Forward only alerts with the severities you select. None selected = all. |
+| **Source filter** | Restrict to specific products (TrustGuard, TrustGate, Cross-product). None selected = all. |
 
 You can also **pause** a destination to stop forwarding without deleting its configuration.
 
@@ -345,6 +428,7 @@ Each integration tracks a rolling 24-hour **delivery health** — the count of f
 | Authentication failed | Regenerate the API key / token and re-save (settings are re-validated on save). |
 | Deliveries failing | Inspect the failed-delivery (dead-letter) list and **requeue** once the destination is healthy. |
 | Nothing forwarded at all | Confirm the alert's severity/source passes the destination's filters. |
+| Audit logs missing | Confirm **Audit logs** is on in the destination's **Filters** tab. Events recorded before you turned it on are not sent. |
 
 ---
 

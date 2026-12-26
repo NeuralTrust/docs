@@ -240,17 +240,18 @@ the thresholds and switch to **Enforce**.
 
 <Steps>
 <Step title="The whole conversation becomes one string">
-The system prompt, if present, and the text of **every** message in the request
-are joined with newlines and sent as a single value. Roles are not sent. Tool
-definitions, tool calls and tool results are not sent. Attachments are not sent.
+The system prompt, if present, the text of **every** message in the request, tool
+results included, and the arguments of every tool call are joined with newlines
+into a single text. Roles, tool definitions and attachments are not sent.
 
 Sending the whole conversation is what lets this policy catch something
-assembled across several turns. It is also what makes it collide with Azure's
-length limit — see **Limits**.
+assembled across several turns. It also means the text grows with every turn —
+see **Limits**.
 </Step>
 <Step title="Azure scores the enabled categories">
-One Analyze Text call per request, carrying the categories you enabled and the
-severity scale you chose. A request whose text is empty after joining is
+One Analyze Text call for a text of up to 10,000 characters, and several for a
+longer one, each carrying the categories you enabled and the severity scale you
+chose. The highest severity per category counts. A request whose text is empty after joining is
 forwarded without calling Azure at all.
 </Step>
 <Step title="Any category at or above its threshold refuses the request">
@@ -273,7 +274,7 @@ refusal may name a category you do not recognise from the console.
 | The request carries no text to analyse | Forwarded; Azure is not called | Forwarded; Azure is not called |
 | The request is on a route that carries no chat (images, audio, files) | Forwarded, recorded as not inspected | Forwarded, recorded as not inspected |
 | Azure times out, errors, throttles, rejects the key or endpoint, or its response is missing a thresholded category | Recorded, decision `failed_open`, request continues | Recorded, decision `failed_open`, request continues |
-| The whole conversation is longer than Azure's 10,000 characters, or the gateway cannot decode the request body before calling Azure | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
+| The whole conversation is longer than about 458,000 characters, or the gateway cannot decode the request body before calling Azure | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
 
 The decision recorded on the event is **`allowed`**, **`block`**, **`reported`**,
 **`failed_open`** or **`failed_closed`** (the content caused the failure and Enforce refused it). **`failed_open`** is the one to look for first on a new
@@ -294,8 +295,8 @@ decoded before Azure was ever called).
   unchecked, with nothing in the response to say so. Only the event and the trace
   record it, as `failed_open` with a `failure_reason`. Validate in Observe, and
   treat a run of `failed_open` as the policy not guarding anything.
-- **The content caused it: blocked in Enforce.** A conversation past Azure's
-  length limit, or a body the gateway cannot decode, is refused with `403` and
+- **The content caused it: blocked in Enforce.** A conversation longer than
+  about 458,000 characters, or a body the gateway cannot decode, is refused with `403` and
   recorded as `failed_closed`.
 - **Observe** only records either case and never blocks.
 </Warning>
@@ -310,25 +311,20 @@ decoded before Azure was ever called).
   content is refused or forwarded, never redacted.
 - **Four categories, and nothing else.** No blocklists, no custom term lists, no
   jailbreak or prompt-shield detection, no protected-material detection.
-- **Azure's length limit applies to the whole conversation.** Azure documents a
-  10,000-character limit on Analyze Text. The policy screens the system
-  prompt and every message, counts the joined conversation in characters before
-  calling Azure and never truncates it, so a conversation over the limit is
-  refused in Enforce and only recorded in Observe. Because a conversation only
-  grows, in Enforce that turn and every turn after it is refused. Treat this
-  policy as suited to short exchanges until you have measured your own.
+- **A long conversation costs several calls.** Azure accepts 10,000 characters per
+  call, so the policy splits a longer conversation into overlapping parts and sends
+  up to four at a time. Every turn sends the whole conversation again. Azure's free
+  tier allows five requests a second, so a long conversation can be throttled by
+  its own calls, which refuses it in Enforce.
+- **A conversation above about 458,000 characters is refused** in Enforce, before
+  any call, and only recorded in Observe. Because a conversation only grows, every
+  turn after it is refused too.
 - **Subscription key only.** No Microsoft Entra ID, no managed identity.
 - **Text only.** Files, images and audio are not sent to Azure. A request on a
   route that carries no chat, such as image generation, audio or files, is not
   inspected: it is forwarded and recorded as not inspected, never refused.
 - **LLM traffic only.** The policy does not apply to MCP (Model Context Protocol)
   tool calls.
-
-Microsoft documents the Analyze Text limit as a **default** maximum of 10,000
-characters, and tells callers to split longer text themselves. Being a default,
-it may be raised on your resource — but nothing in this policy splits anything,
-so until you have confirmed otherwise on your own resource, treat 10,000 as the
-ceiling this policy works within.
 
 ---
 
@@ -384,7 +380,7 @@ fields recorded.
 |---|---|---|
 | Every request is recorded as `failed_open` with `failure_reason: transport`, starting with the first | The endpoint is the bare resource URL, so Azure answers 404 and the request goes through unchecked | Use the full **Analyze Text** URL including `api-version` |
 | `failed_open` on every request after a key rotation | The key in the policy was the one you regenerated | Paste the current key; the resource has two for exactly this |
-| `403`, decision `failed_closed`, that starts partway through a long conversation and never recovers | The joined conversation passed Azure's length limit | Nothing in the policy helps: the conversation only grows. Shorten the history the application sends, or screen with a guardrail that sends one message |
+| `403`, decision `failed_closed`, that starts partway through a long conversation and never recovers | The joined conversation passed about 458,000 characters, or its calls exceed your Azure tier's request rate | Raise the Azure tier if it is the rate. Otherwise shorten the history the application sends, or screen with a guardrail that sends one message |
 | Nothing is ever blocked | The category is toggled off, or its **Block at** is above anything the scale returns | Turn the category on; check the threshold against the severity scale |
 | A threshold changed by itself | You switched the **Severity scale** and it snapped to the nearest legal value | Re-read all four thresholds after changing the scale |
 | The policy will not save | The API key or endpoint is empty, the endpoint is not an absolute `http(s)` URL, or every category is off | The console names the field; all three are checked before the request is sent |

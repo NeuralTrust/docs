@@ -107,10 +107,13 @@ anything, which is why it is worth switching to first — see
 ## How the decision is made
 
 <Steps>
-<Step title="The text is flattened and sent in one call">
-On the request leg, the system prompt and the content of every message are joined
-with newlines into a single string. On the response leg, the assistant's content
-alone. One call, one string.
+<Step title="The text is flattened into one string">
+On the request leg, the system prompt, the content of every message, tool results
+included, and the arguments of every tool call are joined with newlines into a
+single string. On the response leg, the assistant's content alone.
+
+A string of up to 32,768 bytes is one call to OpenAI. A longer one is split into
+overlapping parts, one call each.
 </Step>
 
 <Step title="Scores are aggregated across the returned results">
@@ -138,7 +141,7 @@ with the score OpenAI returned for it. The wording is
 | The Moderations call fails, or its response is incomplete | Decision `failed_open`, request continues | Decision `failed_open`, request continues |
 | The request is on a route that carries no chat (images, audio, files) | Forwarded, recorded as not inspected | Forwarded, recorded as not inspected |
 | The upstream answered with an error (a non-2xx status) | The response is not inspected, recorded as not inspected | Same |
-| The content is larger than OpenAI accepts, or the gateway cannot decode the request/response body before calling OpenAI | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
+| The text is larger than about 720 KB, OpenAI refuses the content, or the gateway cannot decode the request/response body before calling OpenAI | **`403`, refused**, decision `failed_closed` | Recorded, request continues |
 | The policy configuration cannot be parsed | Decision `failed_open`, request continues | Decision `failed_open`, request continues |
 
 Those decision names are what you read on the request's **Policies** tab in
@@ -161,8 +164,8 @@ response body could not be decoded before OpenAI was ever called).
   `failed_open` on the event and the trace, so check the event's `failure_reason`
   field before OpenAI's status page, and treat a run of `failed_open` as the
   policy not guarding anything.
-- **The content caused it: blocked in Enforce.** Content larger than OpenAI
-  accepts, or a body the gateway cannot decode, is refused with `403` and
+- **The content caused it: blocked in Enforce.** A text larger than
+  about 720 KB, content OpenAI refuses, or a body the gateway cannot decode, is refused with `403` and
   recorded as `failed_closed`.
 - **Observe** only records either case and never blocks.
 </Warning>
@@ -176,7 +179,7 @@ response body could not be decoded before OpenAI was ever called).
   scored until you turn it on.
 - **A streamed response is inspected as it is generated**, with **Inspect model
   responses** on. If the check itself fails, the stream is not cut.
-- **Text only, and structure is lost.** Roles, tool calls, tool definitions and
+- **Text only, and structure is lost.** Roles, tool definitions and
   attachments are not sent — the request leg becomes one newline-joined blob. A
   detector that would care which participant said something cannot.
 - **Your own system prompt is scored.** It is the first thing in that blob, and a

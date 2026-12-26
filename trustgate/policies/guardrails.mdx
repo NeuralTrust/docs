@@ -1,17 +1,17 @@
 ---
 title: "Guardrails"
 sidebarTitle: "Overview"
-description: "Six policies inspect what goes in and what comes out. This page is for choosing between them; each has a page of its own for setting it up."
+description: "Seven policies inspect what goes in and what comes out. This page is for choosing between them; each has a page of its own for setting it up."
 ---
 
 A guardrail inspects the traffic passing through the gateway and either lets it
-through, refuses it, or rewrites it. Six of them are available, and they differ
+through, refuses it, or rewrites it. Seven of them are available, and they differ
 in ways that matter before you pick one.
 
 ## Streamed responses
 
-TrustGuard, OpenAI Moderation, Google Model Armor and Regex Replace check a
-streamed response as it is generated. The gateway holds each stretch of text
+TrustGuard, OpenAI Moderation, AWS Bedrock Guardrail, Google Model Armor, Alinia
+and Regex Replace check a streamed response as it is generated. The gateway holds each stretch of text
 briefly, checks it, and only then lets it through. A violation stops the stream
 at that point, but the text released before it has already reached the reader.
 A violation in the first stretch stops it before any text is sent.
@@ -76,14 +76,12 @@ rate limit (`429`).
 TrustGuard also holds streamed tool calls when it inspects the response. On an
 OpenAI-shaped Chat Completions stream, and on Mistral, it keeps the arguments
 of one choice whole until the verdict, then releases the held chunks together.
-OpenAI Moderation, Google Model Armor and Regex Replace leave argument
-fragments to stream as they arrive. What TrustGuard refuses, and the hold cap,
+The other guardrails leave argument fragments to stream as they arrive. What TrustGuard refuses, and the hold cap,
 are on the [TrustGuard](/trustgate/policies/trustguard-guardrail#streamed-tool-calls)
 page.
 
-AWS Bedrock Guardrail does not check streamed responses, and Azure Content
-Safety checks requests only. Put them on the request leg, or rely on
-non-streamed responses, when you need them to stop something.
+Azure Content Safety checks requests only, so it never sees a response, streamed
+or not.
 
 ## Choosing one
 
@@ -94,6 +92,7 @@ non-streamed responses, when you need them to stop something.
 | [Azure Content Safety](/trustgate/policies/azure-content-safety) | LLM, requests only | No | An Azure resource, its endpoint and key |
 | [AWS Bedrock Guardrail](/trustgate/policies/bedrock-guardrail) | LLM, request + optional response | Yes | A guardrail you have already built in Bedrock |
 | [Google Model Armor](/trustgate/policies/google-model-armor) | LLM, request + optional response | Yes | A template in Google Cloud, and an IAM grant |
+| [Alinia](/trustgate/policies/alinia) | LLM, request and response | No | An Alinia key and a detection configuration saved in Alinia |
 | [Regex Replace](/trustgate/policies/regex-replace) | LLM, one leg per policy | Rewrites only — it never refuses | Nothing |
 
 Four questions usually settle it.
@@ -105,7 +104,7 @@ API can do that.
 
 **Do you need the content cleaned rather than the request refused?** TrustGuard,
 Bedrock and Model Armor can rewrite the content in place and let the call
-continue. Azure and OpenAI Moderation return a score, so all they can do is
+continue. Azure, OpenAI Moderation and Alinia return a verdict, so all they can do is
 allow or refuse.
 
 **Is the rule something you can write down exactly?** An internal hostname, a
@@ -113,8 +112,8 @@ ticket reference, a key prefix — that is Regex Replace. It calls nothing, scor
 nothing, and does exactly what the pattern says. For anything needing judgement,
 you want one of the others.
 
-**Do you already own the policy somewhere else?** Bedrock and Model Armor reuse
-a guardrail or template you built in your own cloud account, so the definition
+**Do you already own the policy somewhere else?** Bedrock, Model Armor and Alinia
+reuse a guardrail, template or detection configuration you built in your own account, so the definition
 lives in one place rather than two. That is their real argument, and the cost is
 a setup that happens in the provider's console before this one is any use.
 
@@ -122,14 +121,17 @@ a setup that happens in the provider's console before this one is any use.
 
 **A guardrail that cannot be reached does not stop your traffic, but content it
 cannot check does.** When the provider is unreachable, too slow, rate limiting,
-or rejects the credentials, or the policy's own configuration is the problem, OpenAI Moderation, Azure Content Safety, Bedrock
-and Model Armor forward the call uninspected and record it as
+or rejects the credentials, or the policy's own configuration is the problem, every
+guardrail that calls a service forwards the call uninspected by default and records it as
 **Failed Open**, in Enforce as well as Observe. The trade is that a provider
 outage leaves that traffic unguarded rather than refused, so watch for
-`failed_open` in the event if the guard is something you rely on. TrustGuard
-does the same by default, but its **If the guardrail cannot evaluate** field can
-be set to **Block**, which rejects those requests in Enforce and only records
-them in Observe. See [TrustGuard](/trustgate/policies/trustguard-guardrail#if-the-guardrail-cannot-evaluate). When the
+`failed_open` in the event if the guard is something you rely on. TrustGuard,
+Model Armor and Alinia can be set to refuse those requests in Enforce instead; Observe
+only records them. The field is
+[If the guardrail cannot evaluate](/trustgate/policies/trustguard-guardrail#if-the-guardrail-cannot-evaluate)
+on TrustGuard, [Failure handling](/trustgate/policies/google-model-armor#failure-handling)
+on Model Armor and [Failure mode](/trustgate/policies/alinia#configure-the-policy) on
+Alinia. OpenAI Moderation, Azure Content Safety and Bedrock have no such setting. When the
 content itself is the cause, such as content larger than the provider accepts, a
 body that cannot be read, or a mask that cannot be applied over sensitive data
 the guard found, Enforce refuses the call with `403` and records it as

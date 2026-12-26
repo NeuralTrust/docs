@@ -10,7 +10,8 @@ or `kubectl` on your machine.
 It installs the same
 [`neuraltrust-platform`](https://github.com/NeuralTrust/neuraltrust-platform)
 chart that the Helm instructions use, from the same values. A release made
-with one can be managed with the other, so you can switch at any time. The
+with one can be handed over to the other; see
+[Conflicts with the Helm CLI](/neuraltrust/deployment/upgrades#conflicts-with-the-helm-cli). The
 install guides show both paths:
 [Hybrid](/neuraltrust/deployment/hybrid#install),
 [Self-hosted](/neuraltrust/deployment/external#install) and
@@ -87,7 +88,7 @@ when a newer `ntctl` is out.
 | `ntctl status` | Workload readiness, pods that need attention, and the DNS records to create |
 | `ntctl doctor` | Says what is wrong with an install and how to fix it |
 | `ntctl support-bundle` | Writes a redacted `.tar.gz` for NeuralTrust support |
-| `ntctl preflight` | Runs the install or upgrade checks without changing anything. It reads `NT_FIREWALL_JWT` or `--firewall` like `install`, and checks the firewall key |
+| `ntctl preflight` | Runs the install or upgrade checks without changing anything, apart from the short-lived pod that checks what the cluster can reach. It reads `NT_FIREWALL_JWT` or `--firewall` like `install`, and checks the firewall key |
 | `ntctl render` | Prints the manifests an install would apply, as `helm template` does |
 | `ntctl secrets create` / `print` | Creates, or prints with their values, the Secrets the chart's secrets generator would make |
 | `ntctl version` | The ntctl version, the latest chart version, and whether a newer ntctl is out |
@@ -119,7 +120,7 @@ then `-f` files, then explicit flags.
 
 | Flag | What it sets |
 | --- | --- |
-| `-f values.yaml` | Any chart value, as with `helm -f`. Repeat it to layer files; later files win |
+| `-f values.yaml` | Any chart value, as with `helm -f`. Repeat it to layer files; later files win. `-f -` reads standard input; `install` and `upgrade` then need `--yes` |
 | `--domain` | The base domain for the endpoints, `global.domain` |
 | `--platform` | `aws`, `gcp`, `azure`, `openshift` or `kubernetes`. Default: detected from the cluster |
 | `--mode` | Where the control plane runs: `hybrid` (default), `external` or `saas`. An install's mode cannot change in place |
@@ -129,9 +130,14 @@ then `-f` files, then explicit flags.
 | `--gateway <namespace>/<name>[:<listener>]` | Exposes the endpoints as Gateway API HTTPRoutes on that existing Gateway instead of Ingresses |
 | `--control-plane <domain>` | Hybrid only: the control plane the data plane dials (`global.controlPlane.domain`), when it is not NeuralTrust's for the region |
 | `--operational-telemetry=true\|false` | [Operational telemetry](/neuraltrust/deployment/configuration#operational-telemetry). Off on install; an upgrade without it keeps the install's setting |
+| `--support-telemetry=true\|false`, `--support-telemetry-region eu\|us` | [Support telemetry](/neuraltrust/deployment/support-telemetry). Off on install; an upgrade without it keeps the install's setting. The region is for `external` and `saas` |
 | `--version` | The chart version. Default: the latest supported |
 | `--chart` | A local chart directory or `.tgz`, for clusters without access to the chart registry |
 | `--ignore-capacity` | Treats too little capacity as a warning, for test clusters. Pods that do not fit stay Pending |
+
+`install`, `upgrade`, `preflight` and `doctor` start a short-lived pod that checks
+[what the cluster can reach](/neuraltrust/deployment/validation#preflight).
+`--egress-probe=false` skips it, and `--egress-probe-image` sets its image.
 
 `install` and `upgrade` add `--yes` (ask nothing, take defaults) and
 `--timeout` (default 15 minutes). `install` also takes `--registry-key`,
@@ -154,6 +160,7 @@ them only to Kubernetes Secrets in the install namespace.
 | `NT_REGISTRY_USERNAME`, `NT_REGISTRY_PASSWORD` | Credentials for your own registry (`--image-registry`) |
 | `NT_POSTGRES_URL` | Your own PostgreSQL: `postgres://user:password@host:5432/database?sslmode=require` |
 | `NT_REDIS_URL` | Your own Redis: `redis://:password@host:6379`, or `rediss://` for TLS |
+| `NT_SUPPORT_TELEMETRY_TOKEN` | The enrollment token for [support telemetry](/neuraltrust/deployment/support-telemetry) (Self-hosted and Central) |
 | `ONPREM_SUPERADMIN_EMAIL`, `ONPREM_SUPERADMIN_PASSWORD` | The console's first admin (Self-hosted and Central) |
 | `NT_EMAIL_PROVIDER` and its settings | How the console sends email (Self-hosted and Central): `none`, `resend`, `smtp` or `ses`. Run `ntctl install -h` for every variable |
 
@@ -182,6 +189,7 @@ precedence over the session.
 | 1 | Error |
 | 2 | Unknown command |
 | 3 | Checks failed (`preflight` or `doctor`); nothing was changed |
+| 4 | No release in the namespace (`doctor` or `status`): check `--namespace` and `--release` |
 
 Exit code 3 lets a pipeline gate on `ntctl preflight` or `ntctl doctor` without
 parsing their output. Both also print `--output json`.
