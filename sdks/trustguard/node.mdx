@@ -59,18 +59,25 @@ const client = new TrustGuard({
 
 Create one client per process. `baseUrl` is the workspace URL from the console; `apiKey`
 is the collector's `tgk_…` key, which belongs in the environment or your secret
-store rather than in source.
+store rather than in source. Give `baseUrl` without a path: the SDK adds
+`/v1/evaluate`.
 </Step>
 
 <Step title="Guard both directions" titleSize="h2" id="3-guard-both-directions">
 Call `guard` twice per turn: once before the model request and once after it:
 
 ```ts
+// Build this for each request, so that every call names the right person.
+const context = {
+  consumerId: "support-assistant", // your application or agent
+  sessionId: conversationId,
+  attributes: { user: { id: user.id, email: user.email } }, // the person using it
+};
+
 const inbound = await client.guard({
   payload: { input: userInput },
   direction: "input",
-  consumerId: user.id,
-  sessionId: conversationId,
+  ...context,
 });
 if (inbound.isBlocked) throw new Error("Blocked by TrustGuard (input)");
 const prompt = inbound.transformedPayload ?? { input: userInput };
@@ -80,19 +87,25 @@ const prompt = inbound.transformedPayload ?? { input: userInput };
 const outbound = await client.guard({
   payload: { messages: [{ role: "assistant", content: modelCompletion }] },
   direction: "output",
-  consumerId: user.id,
-  sessionId: conversationId,
+  ...context,
 });
 if (outbound.isBlocked) throw new Error("Blocked by TrustGuard (output)");
+const masked = outbound.transformedPayload as { messages: { content: string }[] } | null;
+const answer = masked?.messages[0].content ?? modelCompletion;
 ```
 
 `direction` selects the policy phase: `input` runs the Input phase and `output`
 runs the Output phase. It **defaults to `input`** when omitted. Always set it so
 that Output rules are not skipped inadvertently.
 
-`consumerId` is the actor findings are grouped under in **Activity**, and gates
-match it as `consumer.id`. `sessionId` is the conversation key; it is synthesized
-if you leave it out, which loses the grouping between turns.
+`consumerId` names the application or agent, and gates match it as `consumer.id`.
+Send the person in `attributes.user`: **Activity** shows it in the **User**
+column. `sessionId` is the conversation key; it is synthesized if you leave it
+out, which loses the grouping between turns.
+
+`transformedPayload` keeps the shape you sent, so read the masked text from the
+same field. The SDK types it as a generic record, which is why TypeScript needs
+the cast.
 
 <Warning>
 Your code must return or throw when `isBlocked` is true. It must also forward
@@ -101,9 +114,52 @@ but the original payload still reaches the model.
 </Warning>
 </Step>
 
-<Step title="Verify" titleSize="h2" id="4-verify">
+<Step title="Guard tool calls" titleSize="h2" id="4-guard-tool-calls">
+If your application runs tools, evaluate each call before it runs and each result
+before the model reads it. Set `protocol: "mcp"` and send a JSON-RPC message,
+even for tools that do not come from an MCP server:
+
+```ts
+async function guardedToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  context: { consumerId: string; sessionId: string; attributes: Record<string, unknown> },
+) {
+  const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
+  const before = await client.guard({
+    payload: call,
+    direction: "input",
+    protocol: "mcp",
+    ...context,
+  });
+  // Nobody is asked here, so "ask" stops the call too.
+  if (before.isBlocked || before.status === "ask") {
+    throw new Error("Tool call stopped by TrustGuard");
+  }
+  const allowed = (before.transformedPayload ?? call) as typeof call;
+
+  const text = await runTool(name, allowed.params.arguments); // your tool dispatch
+
+  const result = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text }] } };
+  const after = await client.guard({
+    payload: result,
+    direction: "output",
+    protocol: "mcp",
+    ...context,
+  });
+  if (after.isBlocked) throw new Error("Tool result blocked by TrustGuard");
+  return ((after.transformedPayload ?? result) as typeof result).result.content[0].text;
+}
+```
+
+`isBlocked` is `false` for `ask`. Check `status` as well, or a call that needs
+confirmation runs without it.
+</Step>
+
+<Step title="Verify" titleSize="h2" id="5-verify">
 1. Run one request through a guarded path with the policy in **Observe** mode.
-2. Confirm the event in TrustGuard **Activity**, under the `consumerId` you passed.
+2. Confirm the event in TrustGuard **Activity**, with the person you sent in
+   `attributes.user` under **User**.
 3. Confirm both directions are there. One event per turn means the `output` call is
    missing.
 
@@ -156,7 +212,7 @@ use [Node.js middleware](/integrations/node-middleware). The SDK does not send t
 | --- | --- | --- | --- |
 | Before the model call | `payload: { input }`, `direction: "input"`, `protocol: "llm"` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII in the prompt ([DLP](/trustguard/detectors/data-loss-prevention)) | **Block** or **Redact**, by your code |
 | After the model call | `payload: { messages: [{ role: "assistant", content: modelCompletion }] }`, `direction: "output"`, `protocol: "llm"` | Sensitive data and off-policy content in the answer | **Block** or **Redact**, by your code |
-| Around your tool dispatch | The same call with `protocol: "mcp"` | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) in tool arguments and tool results | **Block**, by your code |
+| Around your tool dispatch | The JSON-RPC `tools/call` message with `direction: "input"`, then its `result` with `direction: "output"`, both with `protocol: "mcp"`. See [Guard tool calls](#4-guard-tool-calls) | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) in tool arguments and tool results | **Block**, by your code |
 
 Every call is [`POST /v1/evaluate`](/trustguard/api/evaluate) with the collector
 `tgk_…` key, and the policy's [detectors](/trustguard/concepts/detectors) decide the
@@ -182,11 +238,9 @@ Output and skip a completion sent as `input`.
 | `payload` | `payload` | Required. The content to inspect. |
 | `direction` | `direction` | `input` (default) or `output`. Send it on every call, usually twice per turn. |
 | `protocol` | `protocol` | `all` (default) · `llm` · `mcp` · `a2a`. Gates and rules can use this field to distinguish model traffic from tool traffic. |
-| `consumerId` | `consumer_id` | Actor identifier for per-application policy routing. |
+| `consumerId` | `consumer_id` | The application or agent making the call, not the person using it. Used for per-application policy routing. |
 | `sessionId` | `session_id` | Conversation key. Synthesized if omitted. |
-
-Additional routing context belongs in `attributes` on the evaluation body. See
-[Attributes](#attributes).
+| `attributes` | `attributes` | The person, in `user.{id,email}`, and additional routing context. See [Attributes](#attributes). |
 
 **The verdict.** `isBlocked` is the `block` status; `transformedPayload` is the
 rewritten payload, absent unless a Transform rule changed it. The underlying
@@ -214,12 +268,14 @@ handle that case explicitly.
 
 - `consumer_id`: the value passed as `consumerId`; gates match it as `consumer.id`
 - `session_id`: `sessionId`, or a synthesized value
-- `attributes` on the evaluation body: `consumer.{name,tag,type}`, `model.{name,provider}`,
+- `attributes.user.{id,email}`: the person behind the request
+- other `attributes` on the evaluation body: `consumer.{name,tag,type}`, `model.{name,provider}`,
   `collector.type`, `source.application`, `tool.{name,command,arguments}`. Nested form:
   `{ "source": { "application": "…" } }`
 
-Each decision appears in **Activity** under its `consumer_id`. Use a consistent
-identifier for per-user reporting and policy conditions.
+Use the same `consumer_id` for every call of an application, and the same user
+`id` or `email` for every call of a person, so that you can filter **Activity** by
+either one.
 
 ### Troubleshooting
 
@@ -231,6 +287,10 @@ identifier for per-user reporting and policy conditions.
 | A `block` appears in **Activity** and the model answered anyway | The verdict is advisory. Nothing enforces it unless your code returns or throws on `isBlocked` |
 | `401` or `403` on every call | The key is invalid, inactive, or expired. Create a new one on the collector's **Auth** tab |
 | `400` on every call | An unknown top-level field, or a bad `direction` / `protocol` value |
+| `400` on tool calls only | `protocol: "mcp"` was sent with `{ input }`. Send the JSON-RPC message, as in [Guard tool calls](#4-guard-tool-calls) |
+| `404` on every call | `baseUrl` includes a path. Use the address only, without `/v1/evaluate` |
+| **User** is empty in **Activity** | The person was sent in `consumerId`, or not at all. Send it in `attributes.user` |
+| A gate or per-application policy stopped matching after you changed `consumerId` | It matched the old value as `consumer.id`. Update it to the application name. To match a person, use a [verified identity](/trustguard/concepts/policies#exempting-specific-users) |
 | Traffic never appears | The call site is not instrumented, such as a job, queue consumer, or another service calling the provider directly |
 
 ## Related
