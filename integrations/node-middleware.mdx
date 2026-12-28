@@ -65,8 +65,9 @@ app.use(async (req, res, next) => {
   const response = await client.guard({
     payload: { input: JSON.stringify(req.body) },
     direction: "input",
-    consumerId: req.get("x-user-id") ?? "",
+    consumerId: "support-assistant", // your application or agent
     sessionId: req.cookies?.session_id ?? "",
+    attributes: { user: { id: req.get("x-user-id") ?? "" } }, // the person using it
   });
   if (response.isBlocked) {
     return res.status(403).json({ detail: "Blocked by TrustGuard" });
@@ -99,11 +100,12 @@ The following lines determine what the middleware evaluates and enforces:
   a Transform rule changed the payload. If it arrives without a string `input`,
   the middleware returns 503 instead of forwarding the unmasked body.
 
-`consumerId` routes the request to a per-application policy and attributes the
-finding to a person in **Activity**; `sessionId` groups the turns of one
-conversation. The example reads them from an `x-user-id` header and a
-`session_id` cookie. Replace them with the stable user and conversation
-identifiers used by your service.
+`consumerId` names the application or agent and routes the request to a
+per-application policy. `attributes.user` attributes the finding to a person in
+**Activity**, with `id`, `email`, or both; `sessionId` groups the turns of one
+conversation. The example reads the user from an `x-user-id` header and the
+conversation from a `session_id` cookie. Replace them with the stable user and
+conversation identifiers used by your service.
 
 **In Next.js**, run the SDK in a Node.js-compatible runtime. See [Limits](#coverage).
 </Step>
@@ -116,13 +118,18 @@ the route handler with the same client:
 const outbound = await client.guard({
   payload: { messages: [{ role: "assistant", content: modelCompletion }] },
   direction: "output",
-  consumerId: req.get("x-user-id") ?? "",
+  consumerId: "support-assistant",
   sessionId: req.cookies?.session_id ?? "",
+  attributes: { user: { id: req.get("x-user-id") ?? "" } },
 });
 if (outbound.isBlocked) {
   return res.status(403).json({ detail: "Blocked by TrustGuard" });
 }
+const masked = outbound.transformedPayload as { messages: { content: string }[] } | null;
+const answer = masked?.messages[0].content ?? modelCompletion;
 ```
+
+Return `answer`, not the original completion, so that masked values stay masked.
 
 **Set `direction` on every call.** It selects the
 [detector](/trustguard/concepts/detectors) phase: `input` before the model and
@@ -161,7 +168,8 @@ indefinitely.
 
 <Step title="Verify" titleSize="h2" id="5-verify">
 1. Send a POST to a guarded route with a jailbreak string in the body.
-2. Confirm the event in TrustGuard **Activity**, under the `consumerId` you sent.
+2. Confirm the event in TrustGuard **Activity**, with the `x-user-id` value under
+   **User**.
 3. Reconcile the request with the console using `traceId` from the response. It
    is the same identifier the finding carries in **Activity**.
 
@@ -225,7 +233,7 @@ for a `block` verdict; the middleware in the example returns the `403` response.
 | Package | `@neuraltrust/trustguard-sdk` |
 | Import | `import { TrustGuard } from "@neuraltrust/trustguard-sdk"` |
 | Client | `new TrustGuard({ baseUrl, apiKey })` |
-| Call | `client.guard({ payload, direction, consumerId, sessionId })` |
+| Call | `client.guard({ payload, direction, consumerId, sessionId, attributes })` |
 | Verdict | `.isBlocked`, `.transformedPayload` |
 | Mount order | After `express.json()`, before the routes it protects |
 | Scope | `app.use(fn)` for every route, `app.use("/api/chat", fn)` for one prefix |
@@ -241,12 +249,13 @@ any HTTP client.
 
 | Field | Use it for |
 |---|---|
-| `consumerId` | Who is asking. Routes to a per-application policy and attributes the finding in **Activity**. Gates match it as `consumer.id` |
+| `consumerId` | The application or agent making the call, not the person using it. Routes to a per-application policy. Gates match it as `consumer.id` |
+| `attributes.user` | The person behind the request, as `id`, `email`, or both. **Activity** shows it in the **User** column |
 | `sessionId` | Which conversation this turn belongs to. Synthesized if omitted, which breaks the grouping the stateful detectors rely on |
 
-Middleware can read both values from a header, cookie, or session layer. Mount it
-after authentication to use a verified user identity instead of an untrusted
-request header.
+Middleware can read the user and the conversation from a header, cookie, or
+session layer. Mount it after authentication to use a verified user identity
+instead of an untrusted request header.
 
 ### Troubleshooting
 

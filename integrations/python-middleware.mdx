@@ -61,8 +61,9 @@ async def trustguard_middleware(request: Request, call_next):
         response = await client.guard(
             {"input": body.decode()},
             direction="input",
-            consumer_id=request.headers.get("x-user-id", ""),
+            consumer_id="support-assistant",  # your application or agent
             session_id=request.cookies.get("session_id", ""),
+            attributes={"user": {"id": request.headers.get("x-user-id", "")}},  # the person using it
         )
         if response.is_blocked:
             return JSONResponse({"detail": "Blocked by TrustGuard"}, status_code=403)
@@ -84,10 +85,11 @@ Three parts of the example determine enforcement:
   client blocks the event loop for the length of every evaluation, on every
   request.
 
-On the request path, `consumer_id` and `session_id` usually come from an identity
-header and session cookie. `consumer_id` routes the request to a per-application
-policy and attributes the finding in **Activity**. `session_id` groups turns in a
-conversation.
+`consumer_id` names the application or agent and routes the request to a
+per-application policy. `attributes` carries the person, as `user.id`,
+`user.email`, or both, and **Activity** shows it in the **User** column.
+`session_id` groups turns in a conversation. On the request path, the user and the
+session usually come from an identity header and a session cookie.
 
 Where the middleware attaches differs by framework; the `guard()` call does not:
 
@@ -118,12 +120,17 @@ already built:
 outbound = await client.guard(
     {"messages": [{"role": "assistant", "content": model_completion}]},
     direction="output",
-    consumer_id=consumer_id,
+    consumer_id="support-assistant",
     session_id=session_id,
+    attributes={"user": {"id": user_id}},
 )
 if outbound.is_blocked:
     return JSONResponse({"detail": "Blocked by TrustGuard"}, status_code=403)
+masked = outbound.transformed_payload
+answer = masked["messages"][0]["content"] if masked else model_completion
 ```
+
+Return `answer`, not the original completion, so that masked values stay masked.
 
 **Set `direction` on every call.** It selects the
 [detector](/trustguard/concepts/detectors) phase: `input` before the model and
@@ -144,8 +151,8 @@ requires preventive output enforcement. Input enforcement is unaffected.
 
 <Step title="Verify" titleSize="h2" id="5-verify">
 1. Send a POST to a wrapped route with a jailbreak string in the body.
-2. Confirm the event in TrustGuard **Activity**, under the `consumer_id` the
-   middleware sent.
+2. Confirm the event in TrustGuard **Activity**, with the `x-user-id` value under
+   **User**.
 3. Reconcile the run with the console using `trace_id` from the response. It is
    the same identifier the finding carries in **Activity**.
 
@@ -213,7 +220,7 @@ handler receives one.
 | Import | `from trustguard import AsyncTrustGuard` (or `TrustGuard`) |
 | Client | `TrustGuard("<your-trustguard-url>", api_key="<collector-api-key>")` |
 | Async client | `AsyncTrustGuard(…)`, same arguments |
-| Call | `guard(payload, direction=…, protocol=…, consumer_id=…, session_id=…)` |
+| Call | `guard(payload, direction=…, protocol=…, consumer_id=…, session_id=…, attributes=…)` |
 | Verdict | `.is_blocked`, `.transformed_payload` |
 | Body rewrite | `request._body` on Starlette / FastAPI, set to `transformed_payload["input"]` encoded as bytes |
 
@@ -243,15 +250,16 @@ Middleware can send context available at the request layer:
 
 | Field | Where it comes from on the request path |
 |---|---|
-| `consumer_id` | An identity header, `x-user-id` in the example. Routes to a per-application policy and attributes the finding in **Activity**. Gates match it as `consumer.id` |
+| `consumer_id` | A fixed name for your application or agent. Routes to a per-application policy. Gates match it as `consumer.id` |
+| `attributes.user` | An identity header, `x-user-id` in the example. The person behind the request, shown in the **User** column in **Activity** |
 | `session_id` | The session cookie. Synthesized if omitted, which breaks the grouping the stateful detectors rely on |
 | `attributes` | Extra dimensions for gate and detector conditions: `consumer.{name,tag,type}`, `model.{name,provider}`, `collector.type`, `source.application` |
 
-Both defaults in the snippet fall back to `""`. An empty `consumer_id` means no
-per-application policy routing and no attribution in **Activity**, so resolve the
-authenticated user before the middleware runs, or read the verified identity
-exposed by your authentication layer. Context produced by the handler, such as retrieved-document
-provenance, is not available to middleware that runs before the handler.
+The user and the session in the snippet fall back to `""`. An empty user means
+no person in **Activity**, so resolve the authenticated user before the
+middleware runs, or read the verified identity exposed by your authentication
+layer. Context produced by the handler, such as retrieved-document provenance,
+is not available to middleware that runs before the handler.
 
 ### Troubleshooting
 
