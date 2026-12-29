@@ -400,6 +400,58 @@ With two clusters active/passive, put one global LLM URL and one global MCP URL
 in front of both clusters' Ingress resources and configure those stable URLs in
 the console.
 
+## Storage class and encryption at rest
+
+The chart does not encrypt volumes itself. Encryption at rest comes from the
+StorageClass under them. Set an encrypted class **before the first install**: a
+volume cannot change its class later.
+
+```yaml
+global:
+  storageClass: "<encrypted-storage-class>"
+```
+
+From chart v4.15.0, every volume the chart creates uses `global.storageClass`,
+including ClickHouse, PostgreSQL and the watchdog. On earlier versions, those
+three read only their own key. A component's own key wins over the global one:
+
+| Volume | Key |
+| --- | --- |
+| ClickHouse | `clickhouse.persistence.storageClass` |
+| PostgreSQL | `global.postgresql.persistence.storageClass` |
+| Redis | `infrastructure.redis.persistence.storageClass` |
+| Watchdog | `watchdog.persistence.storageClass` |
+| Telemetry collector buffer | `global.observability.collector.bufferPVC.storageClass` |
+
+Whether a class encrypts depends on the platform:
+
+| Platform | Without extra settings | With your own key |
+| --- | --- | --- |
+| GKE | Encrypted with Google-managed keys | `disk-encryption-kms-key` |
+| EKS | Not encrypted, unless the account has EBS encryption by default on or the class sets `encrypted: "true"` | `encrypted: "true"` and `kmsKeyId` |
+| AKS | Encrypted with Microsoft-managed keys | `diskEncryptionSetID` |
+| VMware, OpenShift on-premises, bare metal | Depends on the storage: ask its administrator | Depends on the storage |
+
+For managed PostgreSQL, Redis and ClickHouse, encryption at rest is a setting of
+the service. `clickhouse.backup` writes to the bucket or container you give it,
+so turn on encryption there too.
+
+### Existing installs
+
+Setting `global.storageClass` on a live install does not move the ClickHouse,
+PostgreSQL or watchdog volumes. `helm upgrade` and Flux keep the class each one
+has, and the notes printed after an upgrade name the ones that differ. To move
+to an encrypted class, create a new volume and copy the data into it, after a
+backup.
+
+<Warning>
+**Argo CD:** if your install was created before chart v4.15.0, sets
+`global.storageClass`, and leaves the ClickHouse, PostgreSQL or watchdog key
+empty, set `global.inheritStorageClass: false` before you upgrade, and leave it
+there. Argo CD cannot read the live volumes, so without it the sync fails on an
+immutable field. The data is not touched.
+</Warning>
+
 ## data-plane API
 
 The data-plane API (`data-plane-api`) serves TrustTest red teaming and
