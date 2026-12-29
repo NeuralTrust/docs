@@ -32,29 +32,32 @@ The form prints the resolved figure under the field — *= 10,485,760 bytes*. Re
 it, because of this:
 
 <Warning>
-**The default of 10 megabytes can never fire.** The gateway's own HTTP layer
-refuses a body larger than **8 MiB — 8,388,608 bytes** before any policy runs, and
-that wire limit is not configurable. Any **Allowed Payload Size** at or above
-8,388,608 bytes is unreachable: the request is already gone by the time the
-policy would see it.
+**The gateway's own wire limit applies first.** Before any policy runs, the
+gateway refuses a request body larger than its wire limit, which you cannot
+change from the console:
 
-So raising the setting buys you nothing — there is no headroom above 8 MiB to
-grant. The useful range is strictly *below* it, and the only reason to set this
-field at all is to refuse bodies the gateway would otherwise have accepted. Read
-the *= N bytes* line and keep it under 8,388,608.
+| Traffic | Wire limit |
+|---|---|
+| LLM requests | **128 MiB — 134,217,728 bytes**, counted after a `gzip` or `deflate` body is decoded |
+| MCP tool calls and agent traffic | **8 MiB — 8,388,608 bytes** |
+
+An **Allowed Payload Size** at or above the wire limit for the traffic it
+guards never fires: the request is already gone by the time the policy would see
+it. The default of 10 megabytes therefore works on LLM requests, but can never
+fire on MCP or agent traffic. The setting only *tightens* the wire limit; it
+cannot raise it.
 </Warning>
 
 <Note>
-**A body over the wire limit is refused with `413` by the HTTP server, not by
-this policy.** No policy runs, so no decision is recorded and the request's
+**A body over the wire limit is refused with `413` by the gateway, not by this
+policy.** No policy runs, so no decision is recorded and the request's
 **Policies** tab in **Activity** has nothing to show for it. A `413` with no
 decision behind it is the wire limit, not a misconfigured ceiling.
 
-The refusal carries the HTTP layer's own default body, and it is not JSON: the
-content type is `text/plain; charset=utf-8`, the body is the literal string
-`Request Entity Too Large`, and the connection is closed straight after. A
-client that parses every error body as JSON will fail on this one rather than
-report it.
+The refusal is a JSON error with the code `trustgate_request_too_large`, and its
+message states the limit — for example `request body too large (max 128 MiB)`.
+A client that sends `Expect: 100-continue` with a `Content-Length` over the
+limit gets the `413` before it sends the body.
 </Note>
 
 ### Character limits
@@ -190,7 +193,7 @@ ceilings from those.
 | Over the byte ceiling | `413`, refused | Recorded, **request served** |
 | Over the character ceiling | `413`, refused | Recorded, **request served** |
 | No `Content-Length`, and it is required | `411`, refused | Recorded, then measured as usual |
-| Over the gateway's 8 MiB wire limit | **`413` from the HTTP layer, no policy runs, nothing recorded** | **`413` from the HTTP layer, no policy runs, nothing recorded** |
+| Over the gateway's wire limit (128 MiB for LLM requests, 8 MiB for MCP and agents) | **`413` from the HTTP layer, no policy runs, nothing recorded** | **`413` from the HTTP layer, no policy runs, nothing recorded** |
 | An MCP tool call over a ceiling | `-32001` inside a `200` response | Recorded, call served |
 | Zero or negative ceiling configured | Rejected at save time | Rejected at save time |
 
@@ -200,8 +203,9 @@ nothing that can make it fail open or closed.
 
 ### Limits
 
-- **It cannot see anything larger than 8 MiB.** The wire limit gets there first,
-  and it is not configurable.
+- **It cannot see anything larger than the wire limit** — 128 MiB on LLM
+  requests, 8 MiB on MCP and agent traffic. The wire limit gets there first, and
+  it cannot be changed from the console.
 - **Request leg only.** The size of the model's answer is not checked, on any
   mode.
 - **It measures the body as one blob.** There is no per-field, per-message or
@@ -292,8 +296,8 @@ decision records.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Large requests are refused although the ceiling is well above them | The gateway's 8 MiB wire limit fired first | Expected, and not adjustable. Nothing above 8,388,608 bytes reaches a policy |
-| Raising **Allowed Payload Size** changed nothing | It was already at or above the wire limit | The useful range is below 8 MiB; the setting only *tightens* |
+| Large requests are refused although the ceiling is well above them | The gateway's wire limit fired first | Expected. Nothing above 128 MiB on LLM requests, or 8 MiB on MCP and agent traffic, reaches a policy |
+| Raising **Allowed Payload Size** changed nothing | It was already at or above the wire limit | The useful range is below the wire limit; the setting only *tightens* |
 | `413` with no decision on the request's **Policies** tab | The wire limit refused it before any policy ran | Expected. That `413` is not this policy |
 | The policy will not save | **Max Characters per request** is 0, or the payload size is 0 | Both must be positive; the console accepts 0 in the character field and the gateway does not |
 | Requests are refused for characters although they look short | The count includes the whole serialised body — history, tool definitions, attachments | Have a real request measured — the gateway reports its character count on the response — and set the ceiling from that |
