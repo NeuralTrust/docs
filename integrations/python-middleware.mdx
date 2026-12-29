@@ -47,6 +47,8 @@ Build the client once at module scope and reuse it. The middleware reads the bod
 requests a verdict, and handles it before calling the route handler:
 
 ```python
+import json
+
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 from trustguard import AsyncTrustGuard
@@ -57,14 +59,20 @@ client = AsyncTrustGuard("<your-trustguard-url>", api_key="<collector-api-key>")
 @app.middleware("http")
 async def trustguard_middleware(request: Request, call_next):
     if request.method == "POST":
-        body = await request.body()
-        response = await client.guard(
-            {"input": body.decode()},
-            direction="input",
-            consumer_id="support-assistant",  # your application or agent
-            session_id=request.cookies.get("session_id", ""),
-            attributes={"user": {"id": request.headers.get("x-user-id", "")}},  # the person using it
-        )
+        try:
+            text = json.dumps(json.loads(await request.body()), ensure_ascii=False)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid JSON"}, status_code=400)
+        try:
+            response = await client.guard(
+                {"input": text},
+                direction="input",
+                consumer_id="support-assistant",  # your application or agent
+                session_id=request.cookies.get("session_id", ""),
+                attributes={"user": {"id": request.headers.get("x-user-id", "")}},  # the person using it
+            )
+        except Exception:
+            return JSONResponse({"detail": "The request could not be checked"}, status_code=503)
         if response.is_blocked:
             return JSONResponse({"detail": "Blocked by TrustGuard"}, status_code=403)
         if response.transformed_payload:
@@ -72,14 +80,21 @@ async def trustguard_middleware(request: Request, call_next):
     return await call_next(request)
 ```
 
-Three parts of the example determine enforcement:
+Five parts of the example determine enforcement:
 
+- `json.dumps(json.loads(…), ensure_ascii=False)`: evaluate the parsed JSON, the
+  same text your handler reads. JSON can write any character as an escape, so
+  `Pro\u006aect` in the raw body reaches the handler as `Project`. If you evaluate
+  the raw body, text written that way can pass a Custom Rule or a masking rule.
+- `except Exception`: if TrustGuard does not answer, the request gets a `503` and
+  does not reach your handler unchecked. See [Configuration](#configuration) for
+  the alternative.
 - `if response.is_blocked`: return before `call_next`. Without it, the finding is
   recorded and the request reaches your handler anyway.
 - `request._body = …`: a [DLP](/trustguard/detectors/data-loss-prevention) rule
   masks by rewriting the payload, and `request._body` is where Starlette caches
   the body it will hand the handler. `transformed_payload["input"]` is the masked
-  text of the original body, so assign it as is: the route receives the original
+  text of the JSON body, so assign it as is: the route receives the original
   JSON with only the masked values changed, never the `{"input": …}` wrapper.
 - `AsyncTrustGuard`, not `TrustGuard`: in an async framework, the synchronous
   client blocks the event loop for the length of every evaluation, on every
@@ -107,7 +122,9 @@ synchronous `TrustGuard` client is the right one there.
 Middleware runs on every request by default, including static assets and health
 checks. Filter by path or mount it only on the router that contains AI routes.
 The `request.method == "POST"` condition in the example is a starting point; add
-the path filters required by your application.
+the path filters required by your application. The example answers `400` to a POST
+without a JSON body, so leave out routes that receive forms or files, or evaluate
+them separately.
 </Step>
 
 <Step title="Evaluate the response too" titleSize="h2" id="4-evaluate-the-response-too">
@@ -207,7 +224,7 @@ not pay the latency. Output coverage needs a second evaluation on the response.
 | The completion, from inside the handler | `protocol: "llm"`, `direction: "output"` | Disclosure and unsafe content in the response, before it reaches the client |
 | Anything not carried by an HTTP request | Not applicable | Jobs, queues, cron, and internal calls are outside the middleware scope |
 
-The middleware sends the raw body as `{"input": body.decode()}`, so what is
+The middleware sends the parsed JSON body as text in `{"input": text}`, so what is
 evaluated is the whole request payload, not a prompt field you selected out of it.
 `payload` also accepts a full OpenAI, Anthropic, or Gemini provider body if the
 handler receives one.
@@ -229,8 +246,10 @@ example is returned by your service. The full response carries `status`, `findin
 `transformed_payload`, `trace_id` and `request_id`; see
 [Evaluate API](/trustguard/api/evaluate) for the contract behind the client.
 
-**Decide what an unreachable TrustGuard does.** Wrap the call and handle timeouts
-and connection errors explicitly. See
+**Decide what an unreachable TrustGuard does.** The example answers `503` when the
+call fails, so the route is unavailable until TrustGuard answers. To let the
+request proceed without inspection instead, return `await call_next(request)` from
+that `except`. See
 [the SDK's fail-open/fail-closed guidance](/sdks/trustguard/python#configuration)
 and set a timeout that does not hold requests open indefinitely.
 
@@ -271,6 +290,8 @@ is not available to middleware that runs before the handler.
 | Findings appear but nothing is stopped | The policy is in **Observe** mode, or the middleware logs `is_blocked` and still awaits `call_next` |
 | A masking policy has no effect | `transformed_payload["input"]` is not written back to `request._body`, so the handler reads the original |
 | An `ask` verdict did nothing | On an application collector, `ask` is advisory and requires application code. It never matches on output |
+| A POST returns `400` with `Invalid JSON` | The body is not JSON, such as a form or a file. Leave that route out of the middleware or evaluate it separately |
+| A POST returns `503` with `The request could not be checked` | TrustGuard did not answer, or the URL or the key is wrong |
 | Every endpoint got slower | The middleware is not scoped to the AI routes, so health checks and assets pay an evaluation each |
 | Throughput collapsed under load | The synchronous `TrustGuard` client in an async framework. Use `AsyncTrustGuard` |
 | Handler receives an empty body | A WSGI stream was read in Django or Flask without being restored. Read it once and restore it before calling the next handler. On Starlette and FastAPI, `await request.body()` caches it |
