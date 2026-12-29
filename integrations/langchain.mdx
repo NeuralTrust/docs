@@ -32,10 +32,10 @@ requires passing a conversation identifier on every invocation — see
 
 | Requirement | Notes |
 |---|---|
-| An **Application** collector and its API key | The middleware is a Python client, so create **Agent Security → Collectors → Catalog → Application → Python**. Create the `tgk_…` key on its **Auth** tab, where it is shown once, and assign a policy on the **Policies** tab. There is no LangChain collector type — the key is what identifies the collector. |
+| A **LangChain** collector and its API key | Create **Agent Security → Collectors → Catalog → Agent frameworks → LangChain**. Create the `tgk_…` key on its **Auth** tab, where it is shown once, and assign a policy on the **Policies** tab. |
 | A policy bound to that collector | With Input **and** Output phase rules if you want both directions evaluated. |
 | Egress from your app to `{TRUSTGUARD_BASE_URL}` | The console shows the [base URL](/trustguard/api/evaluate#base-url) for your workspace. |
-| LangChain **1.x** and Python 3.10+ | The middleware API landed in LangChain 1.0. It does not work on 0.x. |
+| LangChain **1.x** and Python 3.11+ | The middleware API landed in LangChain 1.0. It does not work on 0.x. |
 
 Create the policy in **Observe** mode. Observe records decisions in **Activity** without enforcing
 them. Review the results, then switch the policy to Enforce. See
@@ -77,11 +77,19 @@ conversation identifier on every invocation so the turns are evaluated as one
 conversation — see
 [Group the turns of a conversation](#4-group-the-turns-of-a-conversation).
 
-Load credentials from the environment instead of placing them in the constructor:
+Set the TrustGuard address and the API key in the environment instead of placing them in the
+constructor:
 
 ```bash
+export TRUSTGUARD_API_BASE={TRUSTGUARD_BASE_URL}
 export TRUSTGUARD_API_KEY=tgk_...
 ```
+
+<Warning>
+Replace `{TRUSTGUARD_BASE_URL}` with the [base URL](/trustguard/api/evaluate#base-url) of your
+workspace, without `/v1/evaluate`. If `TRUSTGUARD_API_BASE` is not set, the middleware sends the
+key and the traffic to `https://trustguard.neuraltrust.ai`.
+</Warning>
 
 <Warning>
 Pass your tool list as **`payload_tools`**, not `tools`. LangChain defines
@@ -216,7 +224,6 @@ from langchain.agents import create_agent
 from langchain_neuraltrust import TrustGuardMiddleware
 
 guard = TrustGuardMiddleware(
-    api_key="tgk_...",
     check_output=False,
     on_violation=lambda verdict, stage: print(stage, verdict.status, verdict.trace_id),
 )
@@ -248,9 +255,9 @@ middleware owns its HTTP clients.
 | Tool call | ✅ | ✅ | ⚠️ |
 | Tool result | ✅ | ✅ | ⚠️ |
 
-**Ask.** The middleware does not implement an `ask` flow. It treats `ask` as an
-unknown verdict and fails closed, so the result is a **block**. Implement any
-human approval step in the application.
+**Ask.** An agent run has no one to ask, so `ask` does not stop it: the agent
+continues, as with `report`. Use a **Block** action to stop it, or implement the
+human approval step in the application. Before version 1.0.1, `ask` blocked.
 
 **Limits.** The middleware inspects only the configured agent. A service that
 calls the provider directly bypasses it. On streaming routes, output evaluation
@@ -292,6 +299,7 @@ The middleware applies each verdict to agent state as follows:
 |---|---|
 | `allow` | Continues untouched. |
 | `report` | Continues and calls `on_violation`. At message stages, it also records findings in the message's `additional_kwargs["trustguard"]`. At the `check_tool_calls` stage, the report is available only through `on_violation` because there is no message to update. |
+| `ask` | Continues, as `report` does. If the verdict also carries a masked payload, applies it as `transform` does. |
 | `block` | Applies `exit_behavior`, below. |
 | `transform` | At message stages, rewrites matching messages while preserving `message.id`. At the tool-call stage, replaces the pending arguments before dispatch. |
 
@@ -361,7 +369,7 @@ The following cases fail closed even when `fail_open` is configured:
 
 - HTTP 401/403, and 503 entitlement failures
 - any other 4xx/5xx
-- a non-JSON `200`, or an unknown verdict, including `ask`
+- a non-JSON `200`, or an unknown verdict
 - a `transformed_payload` that cannot be applied safely
 - **TLS failures**. An expired or untrusted certificate is a connect error, but
   the middleware treats it as a configuration fault rather than an outage, so
@@ -410,7 +418,8 @@ parsing the payload. Reconcile a run with the console on `trace_id`.
 
 | Symptom | Cause |
 |---|---|
-| An `ask` gate blocked the turn | The middleware has no case for `ask` and an unknown verdict fails closed. Use **block** deliberately, or **report** |
+| An `ask` gate did not stop the turn | The agent continues on `ask`. Use **Block** to stop it |
+| An `ask` gate blocked the turn | The package is older than 1.0.1. Upgrade it |
 | A tool-call finding never appears on a message | There is no message at the `check_tool_calls` stage, so the report reaches `on_violation` only |
 | An input block overwrote the conversation history | `exit_behavior: "replace"` on the input stage rewrites the entire conversation. Use `end` |
 | Every turn blocks even with `fail_open` | A TLS or certificate failure, an auth (401/403) or entitlement error, an unknown verdict, or a transform that could not be applied safely. These never fail open |
