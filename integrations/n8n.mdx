@@ -37,11 +37,11 @@ at a time, which takes two options the node does not set for you — see
 
 | Requirement | Notes |
 |---|---|
-| An **Application** collector and its API key | The node calls the REST endpoint, so create **Agent Security → Collectors → Catalog → Application → REST API**. Create the `tgk_…` key on its **Auth** tab, where it is shown once, and assign a policy on the **Policies** tab. There is no n8n collector type — the key is what identifies the collector. |
+| An **n8n** collector and its API key | Create **Agent Security → Collectors → Catalog → Agent frameworks → n8n**. Create the `tgk_…` key on its **Auth** tab, where it is shown once, and assign a policy on the **Policies** tab. |
 | A policy bound to that collector | With Input **and** Output phase rules if you want both directions evaluated. |
 | Egress from n8n to `{TRUSTGUARD_BASE_URL}` | The console shows the [base URL](/trustguard/api/evaluate#base-url) for your workspace. |
-| Node package **0.2.0** or later | Version 0.2.0 or later recognizes `ask` and routes it to Block. Earlier versions fail the item as an unrecognized verdict. See [how each verdict is handled](#5-wire-the-four-outputs). |
-| An n8n instance where you can install community nodes | Self-hosted instances can install npm packages. **n8n Cloud installs only community nodes verified by n8n**. See [Templates](#templates) when node installation is unavailable. |
+| Node package **0.2.0** or later | Earlier versions fail the item on an `ask` verdict. The output `ask` leaves through depends on the version: see [how each verdict is handled](#5-wire-the-four-outputs). |
+| An n8n instance where you can install community nodes | n8n has verified the node, so you can install it from the nodes panel. **n8n Cloud installs only verified versions**. Self-hosted instances can also install the version on npm. See [Templates](#templates) when node installation is unavailable. |
 | Node 20–24 on the n8n host | The package declares `engines: node >=20 <25`. On Node 25 or later, `npm install` warns and fails under `engine-strict`. |
 
 Create the policy in **Observe** mode. Observe records decisions in **Activity** without enforcing
@@ -51,17 +51,22 @@ them. Review the results, then switch the policy to Enforce. See
 <Steps>
 
 <Step title="Install the node" titleSize="h2" id="1-install-the-node">
-In n8n, **Settings** → **Community nodes** → **Install a community node**, and enter:
+In n8n, open the nodes panel, search for **TrustGuard**, and install **NeuralTrust TrustGuard**.
+n8n offers the latest version it has verified, which can be older than the one on npm.
 
-```text
-@neuraltrust/n8n-nodes-trustguard
-```
-
-Or on the host directly:
+To install the version on npm, run this on the n8n host and restart n8n:
 
 ```bash
-npm install @neuraltrust/n8n-nodes-trustguard
+npm install --prefix ~/.n8n/nodes @neuraltrust/n8n-nodes-trustguard
 ```
+
+n8n loads community nodes only from the `nodes` folder of its data folder, which is `~/.n8n` by
+default. A package installed in another folder is not found.
+
+<Note>
+**Settings** → **Community nodes** → **Install a community node** also installs from npm, but n8n 3.0
+and later hide it unless `N8N_UNVERIFIED_PACKAGES_ENABLED` is `true`.
+</Note>
 
 <Warning>
 In [queue mode](https://docs.n8n.io/hosting/scaling/queue-mode/) the node has to be installed on
@@ -133,18 +138,30 @@ workflow has already streamed the response, the verdict cannot prevent delivery 
 <Step title="Wire the four outputs" titleSize="h2" id="5-wire-the-four-outputs">
 <img
   src="/images/integrations/n8n-verdict-routing.png"
-  alt="n8n workflow showing TrustGuard's four outputs, with a Switch after Block separating Ask verdicts for human approval from blocked requests."
+  alt="n8n workflow showing TrustGuard's four outputs, with a Switch after Report, Transform, and Block separating Ask verdicts for human approval from blocked requests."
 />
 
-This example uses TrustGuard node **0.2.1**, which includes the Ask handling
-introduced in **0.2.0**. Ask is not a fifth output: a Switch on the **Block**
-branch reads `trustguard.status` and sends `ask` items to an approval step.
-Blocked requests do not enter that step.
+Ask is not a fifth output, and the output it uses depends on the node version:
+
+| Node version | `ask` leaves through |
+|---|---|
+| **0.4.0** or later | **Report**, or **Transform** when the verdict also carries masked content |
+| **0.2.0** to **0.3.0** | **Block** |
+
+To hold a request for approval on any version, connect **Report**, **Transform**, and **Block** to a
+Switch that reads `trustguard.status`, as in this example. `ask` items go to an approval step,
+`report` and `transform` items continue, and everything else is denied.
+
+<Warning>
+From **0.4.0**, an `ask` item continues without approval if **Report** and **Transform** connect
+directly to the next step. Before you upgrade a workflow that reads `ask` on the **Block** branch,
+move that check to all three outputs. To stop these requests without an approval step, set the
+policy to Block.
+</Warning>
 
 Download the [Ask approval example](https://github.com/NeuralTrust/docs/blob/develop/examples/n8n/trustguard-ask-approval.json)
-and import it into n8n. The warning on TrustGuard indicates that a credential
-still needs to be assigned. The example ends with chat replies rather than
-calling a model.
+and import it into n8n, then select your credential in the TrustGuard node. The
+example ends with chat replies rather than calling a model.
 
 <Warning>
   This demo asks the chat participant to approve or reject the request. For
@@ -155,9 +172,11 @@ calling a model.
 
 When a participant responds, the approval node returns their decision, not the
 original request. If you replace the approved reply with a model call, retrieve
-the evaluated item from TrustGuard only on that approved branch. For an Ask
-verdict, `guardrailsInput` still contains the block message; the original input
-remains in `chatInput` or `messages`.
+the evaluated item from the Switch only on that approved branch. From **0.4.0**,
+read the input from `guardrailsInput`, or from `messages` in Messages mode, so
+that masked text stays masked. Up to **0.3.0**, `guardrailsInput` contains the
+block message on an Ask verdict, and `chatInput` and `messages` hold the original
+input without masking.
 
 | Verdict | Output | What the node does |
 |---|---|---|
@@ -165,7 +184,7 @@ remains in `chatInput` or `messages`.
 | `report` | **Report** | Passes the text through unchanged. Wire this to the same place as Allow unless you want a separate audit path. |
 | `transform` | **Transform** | Rewrites the text. See the field table below for the destination field. |
 | `block` | **Block** | TrustGuard answered `200`, so this is a branch, not a node error. **Nothing on the item is redacted:** `chatInput` and `messages` still hold the original content. |
-| `ask` | **Block** | The node itself does not prompt for approval, so it routes `ask` to Block. `trustguard.status` remains `ask` for a separate approval step, as shown above. [Ask gates](/trustguard/concepts/policies#gates) match the input phase only. The item is not redacted. |
+| `ask` | **Report** or **Transform** from 0.4.0, **Block** before | The node cannot ask anyone, so from 0.4.0 the item continues. `trustguard.status` remains `ask` for a separate approval step, as shown above. [Ask gates](/trustguard/concepts/policies#gates) match the input phase only. |
 
 Only `allow` and `skip` reach Allow. Any unrecognized verdict reaches Block until the node supports
 it.
@@ -174,8 +193,8 @@ it.
 back to the AI Agent unless you intend to monitor rather than block.
 
 `guardrailsInput` is the field the node writes the evaluated text to, on every branch: the masked
-text on **Transform**, `Blocked by NeuralTrust TrustGuard. trace_id=…` on **Block** and on `ask`,
-and the original text otherwise. It is the field to read downstream.
+text on **Transform**, `Blocked by NeuralTrust TrustGuard. trace_id=…` on **Block**, and the
+original text otherwise. It is the field to read downstream.
 
 | Mode | On `transform`, the masked text is written to | Left as it arrived |
 |---|---|---|
@@ -340,9 +359,9 @@ Use the node when a policy verdict should determine an explicit branch in an n8n
 Model traffic outside a workflow that contains the node is not covered; use a
 [gateway](/integrations/trustgate) for broader enforcement.
 
-**Ask.** Routed to **Block** because the node cannot prompt a user during execution. From
-**0.2.0**, the node recognizes the verdict and routes it. Earlier versions fail the item because
-they do not recognize `ask`.
+**Ask.** The node cannot prompt a user during execution. From **0.4.0**, the item continues through
+**Report** or **Transform**. From **0.2.0** to **0.3.0**, it is routed to **Block**. Earlier versions
+fail the item because they do not recognize `ask`.
 
 **Limits.** Block and redact depend on the workflow wiring. Tool coverage includes only what the
 graph makes explicit. There is no hook inside an AI
@@ -448,8 +467,7 @@ If you can install the node,
 importable workflows covering each operation, option, output, and failure mode. Start with
 `01-input-gate-four-verdicts.json`.
 
-For instances where installing a community node is not an option, including n8n Cloud until the
-node is verified, the [node repository](https://github.com/NeuralTrust/n8n-nodes-trustguard) also
+For instances where installing a community node is not an option, the [node repository](https://github.com/NeuralTrust/n8n-nodes-trustguard) also
 ships three workflows built from **HTTP Request** + **Switch** that call the same endpoint:
 
 | Template | What it does |
@@ -465,6 +483,7 @@ into the workflow JSON because it is stored unencrypted and included in every ex
 
 | Symptom | Cause |
 |---|---|
+| An item that trips an Ask gate continues without approval | The installed node is **0.4.0** or later and **Report** or **Transform** connects directly to the next step. [Check `trustguard.status`](#5-wire-the-four-outputs) on those outputs, or set the policy to Block |
 | An item that trips an Ask gate fails instead of routing | The installed node predates **0.2.0**. Upgrade to 0.2.0 or later for `ask` routing |
 | An item on **Block** still reached the agent with the original prompt | A downstream node reads `chatInput` or `messages`. An AI Agent in `auto` prompt mode reads `chatInput`. Only `guardrailsInput` carries the blocked or masked text |
 | The workflow bypassed evaluation | A branch routes around the node, or the Block branch connects back to the agent. The workflow wiring enforces the verdict |
@@ -480,7 +499,8 @@ into the workflow JSON because it is stored unencrypted and included in every ex
 | Each turn is a separate session even though a key is sent | The expression is `{{ $execution.id }}`, which is a new value per chat turn |
 | Every request resolves to the default policy | No **Consumer ID**, so per-application overrides never match |
 | `npm install` warns or fails on the host | Node 25+. The package declares `engines: node >=20 <25` |
-| The node cannot be installed on n8n Cloud | Cloud installs only community nodes verified by n8n. Use the [templates](#templates) |
+| The latest npm version cannot be installed on n8n Cloud | Cloud installs only the versions n8n has verified. Install the one in the nodes panel, or use the [templates](#templates) |
+| n8n does not find the node after `npm install` | The package is not in the `nodes` folder of the n8n data folder, or n8n was not restarted. See [Install the node](#1-install-the-node) |
 | As an Agent tool, blocks arrive as ordinary results | The tool wrapper reads only the first output. Use the `main` path to enforce |
 
 ## Related

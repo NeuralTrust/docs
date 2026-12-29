@@ -24,16 +24,17 @@ the image whenever the documented controls change.
 ## n8n screenshot
 
 - File: `n8n-verdict-routing.png`
-- Captured: 2026-09-07 from a local n8n 2.35.3 instance with
-  `@neuraltrust/n8n-nodes-trustguard` 0.2.1.
+- Captured: 2026-12-29 from a local n8n 3.7.6 instance with
+  `@neuraltrust/n8n-nodes-trustguard` 0.4.0.
 - Workflow: [`trustguard-ask-approval.json`](../../examples/n8n/trustguard-ask-approval.json),
   adapted from the node's [four-verdict example](https://github.com/NeuralTrust/n8n-nodes-trustguard/blob/main/examples/workflows/01-input-gate-four-verdicts.json).
 - The real n8n canvas shows the installed TrustGuard node and its four named
-  outputs. A Switch after Block separates `ask` from `block` and routes Ask to
-  a chat approval step. Ask support was added in 0.2.0; it does not add a fifth
-  output to the node.
-- This is a configuration example. The workflow was not executed and no live
-  collector key, customer data, or external model connection was used.
+  outputs. A Switch after Report, Transform, and Block reads `trustguard.status`
+  and routes Ask to a chat approval step. Ask leaves through Report or Transform
+  from 0.4.0, and through Block from 0.2.0 to 0.3.0; it is not a fifth output.
+- This is a configuration example. The capture shows the workflow before any
+  run, and no live collector key, customer data, or external model connection
+  was used.
 - The chat participant is the approver in this demo. A production workflow that
   requires an authorized reviewer must use an authenticated approval channel
   restricted to those reviewers.
