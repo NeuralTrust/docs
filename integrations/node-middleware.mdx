@@ -62,21 +62,26 @@ const client = new TrustGuard({
 
 app.use(async (req, res, next) => {
   if (req.method !== "POST") return next();
-  const response = await client.guard({
-    payload: { input: JSON.stringify(req.body) },
-    direction: "input",
-    consumerId: req.get("x-user-id") ?? "",
-    sessionId: req.cookies?.session_id ?? "",
-  });
-  if (response.isBlocked) {
-    return res.status(403).json({ detail: "Blocked by TrustGuard" });
-  }
-  if (response.transformedPayload) {
-    const masked = response.transformedPayload.input;
-    if (typeof masked !== "string") {
-      return res.status(503).json({ detail: "TrustGuard mask could not be applied" });
+  try {
+    const response = await client.guard({
+      payload: { input: JSON.stringify(req.body) },
+      direction: "input",
+      consumerId: "support-assistant", // your application or agent
+      sessionId: req.cookies?.session_id ?? "",
+      attributes: { user: { id: req.get("x-user-id") ?? "" } }, // the person using it
+    });
+    if (response.isBlocked) {
+      return res.status(403).json({ detail: "Blocked by TrustGuard" });
     }
-    req.body = JSON.parse(masked);
+    if (response.transformedPayload) {
+      const masked = response.transformedPayload.input;
+      if (typeof masked !== "string") {
+        return res.status(503).json({ detail: "TrustGuard mask could not be applied" });
+      }
+      req.body = JSON.parse(masked);
+    }
+  } catch {
+    return res.status(503).json({ detail: "The request could not be checked" });
   }
   next();
 });
@@ -98,12 +103,17 @@ The following lines determine what the middleware evaluates and enforces:
   rewritten body with its original fields. `transformedPayload` is absent unless
   a Transform rule changed the payload. If it arrives without a string `input`,
   the middleware returns 503 instead of forwarding the unmasked body.
+- `try/catch`: a failed check returns 503 for that request only. Express 4 does not
+  handle a rejected promise in asynchronous middleware, so without the `catch` one
+  failed check ends the Node.js process. See
+  [step 4](#4-decide-what-an-unreachable-trustguard-does).
 
-`consumerId` routes the request to a per-application policy and attributes the
-finding to a person in **Activity**; `sessionId` groups the turns of one
-conversation. The example reads them from an `x-user-id` header and a
-`session_id` cookie. Replace them with the stable user and conversation
-identifiers used by your service.
+`consumerId` names the application or agent and routes the request to a
+per-application policy. `attributes.user` attributes the finding to a person in
+**Activity**, with `id`, `email`, or both; `sessionId` groups the turns of one
+conversation. The example reads the user from an `x-user-id` header and the
+conversation from a `session_id` cookie. Replace them with the stable user and
+conversation identifiers used by your service.
 
 **In Next.js**, run the SDK in a Node.js-compatible runtime. See [Limits](#coverage).
 </Step>
@@ -116,13 +126,18 @@ the route handler with the same client:
 const outbound = await client.guard({
   payload: { messages: [{ role: "assistant", content: modelCompletion }] },
   direction: "output",
-  consumerId: req.get("x-user-id") ?? "",
+  consumerId: "support-assistant",
   sessionId: req.cookies?.session_id ?? "",
+  attributes: { user: { id: req.get("x-user-id") ?? "" } },
 });
 if (outbound.isBlocked) {
   return res.status(403).json({ detail: "Blocked by TrustGuard" });
 }
+const masked = outbound.transformedPayload as { messages: { content: string }[] } | null;
+const answer = masked?.messages[0].content ?? modelCompletion;
 ```
+
+Return `answer`, not the original completion, so that masked values stay masked.
 
 **Set `direction` on every call.** It selects the
 [detector](/trustguard/concepts/detectors) phase: `input` before the model and
@@ -140,28 +155,34 @@ requires preventive output enforcement. Input enforcement is unaffected.
 </Step>
 
 <Step title="Decide what an unreachable TrustGuard does" titleSize="h2" id="4-decide-what-an-unreachable-trustguard-does">
-Handle timeouts, connection errors, and authentication failures explicitly. An
-unhandled rejection in asynchronous middleware can leave the request pending.
+The `catch` in the middleware covers timeouts, connection errors, authentication
+failures, and a masked body that is not valid JSON. The last one happens when a
+rule masks a number written without quotes, so send those values as strings.
+
+Keep the `catch` whichever behavior you choose. Without it, Express 4 ends the
+Node.js process and Express 5 returns its own error page.
 
 ```ts
 try {
   const response = await client.guard({ /* … */ });
   // … enforce the verdict …
 } catch (err) {
-  return res.status(503).json({ detail: "TrustGuard unreachable" }); // fail closed
-  // or: next();                                                     // fail open
+  return res.status(503).json({ detail: "The request could not be checked" }); // fail closed
+  // or, to fail open: return next();
 }
 ```
 
 Fail-closed handling makes the AI route unavailable when evaluation fails.
-Fail-open handling lets the request proceed without inspection. Choose the
+Fail-open handling lets the request proceed without inspection, and forwards the
+original, unmasked body when a mask leaves invalid JSON. Choose the
 behavior per route and set a timeout that does not hold requests open
 indefinitely.
 </Step>
 
 <Step title="Verify" titleSize="h2" id="5-verify">
 1. Send a POST to a guarded route with a jailbreak string in the body.
-2. Confirm the event in TrustGuard **Activity**, under the `consumerId` you sent.
+2. Confirm the event in TrustGuard **Activity**, with the `x-user-id` value under
+   **User**.
 3. Reconcile the request with the console using `traceId` from the response. It
    is the same identifier the finding carries in **Activity**.
 
@@ -225,7 +246,7 @@ for a `block` verdict; the middleware in the example returns the `403` response.
 | Package | `@neuraltrust/trustguard-sdk` |
 | Import | `import { TrustGuard } from "@neuraltrust/trustguard-sdk"` |
 | Client | `new TrustGuard({ baseUrl, apiKey })` |
-| Call | `client.guard({ payload, direction, consumerId, sessionId })` |
+| Call | `client.guard({ payload, direction, consumerId, sessionId, attributes })` |
 | Verdict | `.isBlocked`, `.transformedPayload` |
 | Mount order | After `express.json()`, before the routes it protects |
 | Scope | `app.use(fn)` for every route, `app.use("/api/chat", fn)` for one prefix |
@@ -241,12 +262,13 @@ any HTTP client.
 
 | Field | Use it for |
 |---|---|
-| `consumerId` | Who is asking. Routes to a per-application policy and attributes the finding in **Activity**. Gates match it as `consumer.id` |
+| `consumerId` | The application or agent making the call, not the person using it. Routes to a per-application policy. Gates match it as `consumer.id` |
+| `attributes.user` | The person behind the request, as `id`, `email`, or both. **Activity** shows it in the **User** column |
 | `sessionId` | Which conversation this turn belongs to. Synthesized if omitted, which breaks the grouping the stateful detectors rely on |
 
-Middleware can read both values from a header, cookie, or session layer. Mount it
-after authentication to use a verified user identity instead of an untrusted
-request header.
+Middleware can read the user and the conversation from a header, cookie, or
+session layer. Mount it after authentication to use a verified user identity
+instead of an untrusted request header.
 
 ### Troubleshooting
 
@@ -259,7 +281,8 @@ request header.
 | Output-phase rules never fire | The middleware only sends `direction: "input"`. Add the output call in the handler |
 | Findings appear but nothing is stopped | The policy is in **Observe** mode, or the code logs `isBlocked` without returning a response |
 | A masking policy has no effect | `req.body` is not restored from `transformedPayload.input`, so the handler still reads the original |
-| The request hangs on a TrustGuard error | An async middleware that rejects without a `catch`. Decide fail-open or fail-closed explicitly |
+| The process ends on a TrustGuard error | Express 4 with an async middleware that rejects without a `catch`. Keep the `catch` and decide fail-open or fail-closed explicitly |
+| A POST returns `503` with `The request could not be checked` | TrustGuard did not answer, the URL or the key is wrong, the masked body is not valid JSON, or, on Express 5, the POST has no JSON body |
 | The SDK fails to load in Next.js | The deployment runtime may not support the SDK. Move the check into a route handler configured to use Node.js |
 | Latency on unrelated endpoints | The middleware is mounted globally. Scope it to the AI routes |
 | `401` / `403` from TrustGuard | Missing, invalid, revoked or expired collector key |

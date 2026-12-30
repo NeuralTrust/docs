@@ -62,7 +62,8 @@ request:
           "direction": "input",
           "payload": {"input": "summarize this customer call"},
           "session_id": "sess-123",
-          "consumer_id": "alex@acme.com",
+          "consumer_id": "support-assistant",
+          "attributes": {"user": {"email": "alex@acme.com"}},
       },
   ).json()
   ```
@@ -76,7 +77,8 @@ request:
       direction: "input",
       payload: { input: "summarize this customer call" },
       session_id: "sess-123",
-      consumer_id: "alex@acme.com",
+      consumer_id: "support-assistant",
+      attributes: { user: { email: "alex@acme.com" } },
     }),
   })
   const verdict = await res.json()
@@ -91,7 +93,8 @@ request:
       "direction": "input",
       "payload": { "input": "summarize this customer call" },
       "session_id": "sess-123",
-      "consumer_id": "alex@acme.com"
+      "consumer_id": "support-assistant",
+      "attributes": { "user": { "email": "alex@acme.com" } }
     }'
   ```
 </CodeGroup>
@@ -142,7 +145,8 @@ completion sent as an `assistant` message:
               "messages": [{"role": "assistant", "content": "Here is a summary…"}]
           },
           "session_id": "sess-123",
-          "consumer_id": "alex@acme.com",
+          "consumer_id": "support-assistant",
+          "attributes": {"user": {"email": "alex@acme.com"}},
       },
   ).json()
   ```
@@ -158,7 +162,8 @@ completion sent as an `assistant` message:
         messages: [{ role: "assistant", content: "Here is a summary…" }],
       },
       session_id: "sess-123",
-      consumer_id: "alex@acme.com",
+      consumer_id: "support-assistant",
+      attributes: { user: { email: "alex@acme.com" } },
     }),
   })
   const verdict = await res.json()
@@ -175,7 +180,8 @@ completion sent as an `assistant` message:
         "messages": [{ "role": "assistant", "content": "Here is a summary…" }]
       },
       "session_id": "sess-123",
-      "consumer_id": "alex@acme.com"
+      "consumer_id": "support-assistant",
+      "attributes": { "user": { "email": "alex@acme.com" } }
     }'
   ```
 </CodeGroup>
@@ -209,8 +215,8 @@ Implement these behaviors in your HTTP client:
 <Step title="Verify" titleSize="h2" id="6-verify">
 1. Post the [input call](#2-evaluate-the-input) with a prompt that should trip a
    rule in your policy.
-2. Confirm the finding in TrustGuard **Activity**, under the `consumer_id` you
-   sent.
+2. Confirm the finding in TrustGuard **Activity**, with the person you sent in
+   `attributes.user` under **User**.
 3. Repeat with `direction: "output"` to confirm that the Output phase runs. The
    output evaluation requires a separate request.
 
@@ -255,7 +261,7 @@ sites include:
 | The prompt, before the model call | `protocol: "llm"`, `direction: "input"` | Jailbreaks ([Prompt Guard](/trustguard/detectors/content-security#prompt-guard)); secrets and PII in the prompt ([DLP](/trustguard/detectors/data-loss-prevention)) |
 | The completion, after it | `protocol: "llm"`, `direction: "output"` | Sensitive data leaving in the response; policy-violating content reaching the user |
 | A tool call, before you dispatch it | `protocol: "mcp"`, `direction: "input"`, the MCP `tools/call` body as `payload` | Out-of-policy tool calls the model chose |
-| A tool result, before it re-enters the prompt | `protocol: "mcp"`, `direction: "output"` | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) riding back in tool output |
+| A tool result, before it re-enters the prompt | `protocol: "mcp"`, `direction: "output"`, the JSON-RPC message with the `result` as `payload` | [Indirect prompt injection](/trustguard/detectors/agent-mcp-security) riding back in tool output |
 
 `protocol` is available as a gate and rule condition (`all` · `llm` · `mcp` ·
 `a2a`), so one policy can treat model traffic and tool traffic differently. For
@@ -283,7 +289,7 @@ the body.
 | `direction` | No | `input` (default) or `output`. Selects the policy detector phase. TrustGate sets it automatically; direct API clients should set it on each call, usually twice per turn. |
 | `protocol` | No | `all` (default) · `llm` · `mcp` · `a2a`. |
 | `session_id` | No | Conversation or correlation key. Synthesized if omitted. |
-| `consumer_id` | No | Actor identifier and key for per-application policy routing. |
+| `consumer_id` | No | The application or agent making the call, not the person using it. Key for per-application policy routing. |
 | `attributes` | No | Extra dimensions for gate and detector conditions. See [Attributes](#attributes). |
 
 **Strict decoding.** Unknown top-level fields are rejected with `400`. Do **not**
@@ -331,16 +337,16 @@ Include the application context required by your policy:
 
 | Field | What it does |
 |---|---|
-| `consumer_id` | Who made the request, such as a user ID, email, or device fingerprint. Drives per-application policy routing, and gates match it as `consumer.id`. |
+| `consumer_id` | The application or agent making the call, not the person using it. Drives per-application policy routing, and gates match it as `consumer.id`. |
+| `attributes.user` | The person behind the request, as `id`, `email`, or both. **Activity** shows it in the **User** column. |
 | `session_id` | Which conversation the message belongs to. Synthesized if omitted, which breaks correlation between the two halves of a turn. |
 | `attributes` | Nested context for gate and detector conditions: `consumer.{name,tag,type}`, `model.{name,provider}`, `collector.type`, `source.application`, `tool.{name,command,arguments}`. |
 
 ```json
-"attributes": { "consumer": { "type": "guest" }, "model": { "name": "gpt-4o" } }
+"attributes": { "user": { "email": "alex@acme.com" }, "model": { "name": "gpt-4o" } }
 ```
 
-Every decision appears in **Activity** under that `consumer_id`. Set
-`source.application` when several services share a collector so events can be
+Set `source.application` when several services share a collector so events can be
 filtered by service.
 
 ### Troubleshooting
